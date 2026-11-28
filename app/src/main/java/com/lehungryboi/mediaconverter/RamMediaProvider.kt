@@ -119,7 +119,7 @@ class RamMediaProvider : ContentProvider() {
         uri: Uri,
         values: ContentValues?,
         selection: String?,
-        selectionArgs: Array<out String?
+        selectionArgs: Array<out String>?
     ): Int = throw UnsupportedOperationException("Read/write through openFile only")
 
     private fun sessionIdFromUri(uri: Uri): String {
@@ -218,6 +218,14 @@ internal object RamOutputStore {
         if (session.releaseRequested && session.openDescriptors == 0) {
             removeSessionLocked(sessionId, session)
         }
+    }
+
+    fun requestReleaseAllForSession(sessionId: String): RamOutputMemoryStats = synchronized(lock) {
+        val session = sessions[sessionId] ?: return@synchronized memoryStatsLocked()
+        session.releaseRequested = true
+        if (currentSessionId == sessionId) currentSessionId = null
+        if (session.openDescriptors == 0) removeSessionLocked(sessionId, session)
+        memoryStatsLocked()
     }
 
     fun requestReleaseAll(): RamOutputMemoryStats = synchronized(lock) {
