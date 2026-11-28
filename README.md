@@ -15,6 +15,7 @@ A small Android app for combining PiliPlus DASH audio/video streams into a share
 - Pushes to any other branch replace that branch's own GitHub Release, marked **Pre-release**. The release tag is stable for that branch, so its download URL does not change on each commit.
 - Pull requests run validation but do not publish a Release.
 - The APK still carries a build version derived from the Actions run number; only the Release slot and download URL stay rolling.
+- Previously published `v1.0.N` releases remain as historical builds; new commits no longer create a separate permanent versioned Release.
 
 ## Main workflow
 
