@@ -53,7 +53,7 @@ jobs:
         if: success()
         run: echo "[Download APK artifact](${{ steps.apk.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish or update GitHub Release
+      - name: Publish versioned and latest GitHub Releases
         if: success() && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,13 +63,24 @@ jobs:
         run: |
           set -euo pipefail
           APK="app/build/outputs/apk/debug/app-debug.apk"
+          VERSION_NAME="$(grep -E 'versionName[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          test -n "$VERSION_NAME"
+          VERSION_TAG="v${VERSION_NAME}"
+          NOTES="Media Converter ${VERSION_TAG}. Built from commit ${GITHUB_SHA}. Build #${GITHUB_RUN_NUMBER}.\\n\\nThis is a debug build, not a signed production release."
+
+          if gh release view "$VERSION_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$VERSION_TAG" "$APK#Media-Converter-${VERSION_TAG}.apk" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$VERSION_TAG" --repo "$GITHUB_REPOSITORY" --title "Media Converter ${VERSION_TAG}" --notes "$NOTES"
+          else
+            gh release create "$VERSION_TAG" "$APK#Media-Converter-${VERSION_TAG}.apk" --repo "$GITHUB_REPOSITORY" --title "Media Converter ${VERSION_TAG}" --notes "$NOTES" --target "$GITHUB_SHA"
+          fi
+
           TAG="latest"
-          NOTES="Automated debug APK built from commit ${GITHUB_SHA}. Build #${GITHUB_RUN_NUMBER}.\n\nThis is a debug build, not a signed production release."
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK#Media-Converter-debug.apk" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" "$APK#app-debug.apk" --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "Media Converter - Latest Debug Build" --notes "$NOTES" --latest
           else
-            gh release create "$TAG" "$APK#Media-Converter-debug.apk" --repo "$GITHUB_REPOSITORY" --title "Media Converter - Latest Debug Build" --notes "$NOTES" --target "$GITHUB_SHA" --latest
+            gh release create "$TAG" "$APK#app-debug.apk" --repo "$GITHUB_REPOSITORY" --title "Media Converter - Latest Debug Build" --notes "$NOTES" --target "$GITHUB_SHA" --latest
           fi
 
       - name: Add Release download link to build summary
