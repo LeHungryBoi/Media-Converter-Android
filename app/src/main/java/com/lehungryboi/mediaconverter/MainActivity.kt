@@ -229,11 +229,11 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                 pairs = found
                 selected = selected?.let { current ->
                     found.firstOrNull { it.stableKey == current.stableKey }
-                } ?: found.firstOrNull()
+                }
                 status = if (found.isEmpty()) {
                     "沒有找到可合併的影片。確認 PiliPlus 下載目錄裡有完整的音訊與影片檔案。"
                 } else {
-                    "已載入 ${found.size} 部影片。"
+                    ""
                 }
             }.onFailure { error ->
                 status = "掃描失敗：${error.message ?: error.javaClass.simpleName}"
@@ -277,20 +277,6 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         }
     }
 
-    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            videoUri = uri
-            selected = null
-            status = "已選擇影片來源。"
-        }
-    }
-    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            audioUri = uri
-            selected = null
-            status = "已選擇音訊來源。"
-        }
-    }
     val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")) { uri ->
         if (uri != null && outputReady) {
             scope.launch {
@@ -506,35 +492,15 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
 
                 if (pairs.isEmpty() && !scanning) {
                     item(key = "empty-feed") {
-                        OutlinedCard {
-                            Column(
-                                Modifier.fillMaxWidth().padding(18.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text("目前沒有影片", fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    status,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                OutlinedButton(onClick = { scanSavedSource() }) {
-                                    Icon(Icons.Default.Refresh, contentDescription = null)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("重新整理")
-                                }
-                            }
-                        }
+                        Text(
+                            status.ifBlank { "目前沒有可合併的影片。" },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
 
                 if (pairs.isNotEmpty()) {
-                    item {
-                        Text(
-                            "找到的影片（${pairs.size}）",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
                     items(pairs, key = { it.stableKey }, contentType = { "media" }) { pair ->
                         Card(
                             onClick = { selected = pair },
@@ -586,54 +552,39 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     }
                 }
 
-                item {
-                    OutlinedCard {
-                        Column(
-                            Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
+                if (converting) {
+                    item(key = "conversion-progress") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                "手動選擇檔案",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
+                                status.ifBlank { "正在合併影片…" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            OutlinedButton(
-                                onClick = { videoPicker.launch(arrayOf("*/*")) },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(if (videoUri == null) "選擇 video.m4s / 影片" else "已選擇影片來源")
-                            }
-                            OutlinedButton(
-                                onClick = { audioPicker.launch(arrayOf("*/*")) },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(if (audioUri == null) "選擇 audio.m4s / 音訊" else "已選擇音訊來源")
-                            }
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
                         }
                     }
                 }
 
-                item {
-                    Card {
-                        Column(
-                            Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                "狀態",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(status, style = MaterialTheme.typography.bodyMedium)
-                            if (converting) {
-                                LinearProgressIndicator(Modifier.fillMaxWidth())
-                            }
-                            if (outputReady) {
+                if (outputReady) {
+                    item(key = "conversion-output") {
+                        Card {
+                            Column(
+                                Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
                                 Text(
-                                    "RAM 暫存 · ${formatBytes(outputSizeBytes)}",
+                                    "已完成合併",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "$outputName · RAM 暫存 · ${formatBytes(outputSizeBytes)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (status.startsWith("已匯出") || status.startsWith("匯出失敗")) {
+                                    Text(status, style = MaterialTheme.typography.bodySmall)
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
                                         onClick = { shareOutput() },
@@ -655,6 +606,16 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                 }
                             }
                         }
+                    }
+                }
+
+                if (!scanning && !converting && !outputReady && status.isNotBlank()) {
+                    item(key = "scan-or-error-status") {
+                        Text(
+                            status,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
