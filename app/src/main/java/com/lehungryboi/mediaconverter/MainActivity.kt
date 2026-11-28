@@ -1,6 +1,7 @@
 package com.lehungryboi.mediaconverter
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -10,6 +11,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,6 +25,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -30,13 +34,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
-import coil.compose.AsyncImage
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -356,30 +361,14 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                 Modifier.fillMaxWidth().padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    Modifier
+                                MediaThumbnail(
+                                    pair = pair,
+                                    modifier = Modifier
                                         .width(116.dp)
                                         .height(78.dp)
                                         .clip(MaterialTheme.shapes.medium)
-                                        .background(MaterialTheme.colorScheme.surfaceVariant),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    val thumbnailModel: Any? = pair.coverFile ?: pair.coverUri ?: pair.coverUrl
-                                    if (thumbnailModel != null) {
-                                        AsyncImage(
-                                            model = thumbnailModel,
-                                            contentDescription = "影片縮圖",
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop
-                                        )
-                                    } else {
-                                        Icon(
-                                            Icons.Default.VideoFile,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                )
                                 Spacer(Modifier.width(12.dp))
                                 Column(
                                     Modifier.weight(1f),
@@ -488,6 +477,59 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MediaThumbnail(pair: MediaPair, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    var bitmap by remember(pair.coverFile, pair.coverUri, pair.coverUrl) {
+        mutableStateOf<ImageBitmap?>(null)
+    }
+
+    LaunchedEffect(pair.coverFile, pair.coverUri, pair.coverUrl) {
+        bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                val decoded = when {
+                    pair.coverFile?.isFile == true ->
+                        BitmapFactory.decodeFile(pair.coverFile.absolutePath)
+                    pair.coverUri != null ->
+                        context.contentResolver.openInputStream(pair.coverUri)
+                            ?.use { BitmapFactory.decodeStream(it) }
+                    !pair.coverUrl.isNullOrBlank() -> {
+                        val connection = URL(pair.coverUrl).openConnection().apply {
+                            connectTimeout = 8000
+                            readTimeout = 8000
+                        }
+                        try {
+                            connection.getInputStream().use { BitmapFactory.decodeStream(it) }
+                        } finally {
+                            (connection as? HttpURLConnection)?.disconnect()
+                        }
+                    }
+                    else -> null
+                }
+                decoded?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+
+    Box(modifier, contentAlignment = Alignment.Center) {
+        val loaded = bitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
+                contentDescription = "影片縮圖",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop
+            )
+        } else {
+            Icon(
+                Icons.Default.VideoFile,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
