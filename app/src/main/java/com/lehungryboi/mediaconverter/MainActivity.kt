@@ -643,34 +643,21 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
 @Composable
 private fun MediaThumbnail(pair: MediaPair, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    var bitmap by remember(pair.coverFile, pair.coverUri, pair.coverUrl) {
+    val cacheKey = remember(pair.coverFile, pair.coverUri, pair.coverUrl) {
+        when {
+            pair.coverFile != null ->
+                "file:${pair.coverFile.absolutePath}:${pair.coverFile.length()}:${pair.coverFile.lastModified()}"
+            pair.coverUri != null -> "uri:${pair.coverUri}"
+            else -> "url:${pair.coverUrl.orEmpty()}"
+        }
+    }
+    var bitmap by remember(cacheKey) {
         mutableStateOf<ImageBitmap?>(null)
     }
 
-    LaunchedEffect(pair.coverFile, pair.coverUri, pair.coverUrl) {
+    LaunchedEffect(cacheKey) {
         bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val decoded = when {
-                    pair.coverFile?.isFile == true ->
-                        BitmapFactory.decodeFile(pair.coverFile.absolutePath)
-                    pair.coverUri != null ->
-                        context.contentResolver.openInputStream(pair.coverUri)
-                            ?.use { BitmapFactory.decodeStream(it) }
-                    !pair.coverUrl.isNullOrBlank() -> {
-                        val connection = URL(pair.coverUrl).openConnection().apply {
-                            connectTimeout = 8000
-                            readTimeout = 8000
-                        }
-                        try {
-                            connection.getInputStream().use { BitmapFactory.decodeStream(it) }
-                        } finally {
-                            (connection as? HttpURLConnection)?.disconnect()
-                        }
-                    }
-                    else -> null
-                }
-                decoded?.asImageBitmap()
-            }.getOrNull()
+            loadCachedThumbnail(context, pair, cacheKey)?.asImageBitmap()
         }
     }
 
@@ -690,6 +677,83 @@ private fun MediaThumbnail(pair: MediaPair, modifier: Modifier = Modifier) {
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
+    }
+}
+
+private fun loadCachedThumbnail(context: Context, pair: MediaPair, cacheKey: String): Bitmap? {
+    ThumbnailMemoryCache.get(cacheKey)?.let { return it }
+
+    val bitmap = runCatching {
+        when {
+            pair.coverFile?.isFile == true ->
+                decodeSampledBitmap { pair.coverFile.inputStream() }
+            pair.coverUri != null ->
+                decodeSampledBitmap { context.contentResolver.openInputStream(pair.coverUri) }
+            !pair.coverUrl.isNullOrBlank() -> {
+                val cachedFile = downloadThumbnailToCache(context, pair.coverUrl)
+                cachedFile?.let { decodeSampledBitmap { it.inputStream() } }
+            }
+            else -> null
+        }
+    }.getOrNull()
+
+    if (bitmap != null) ThumbnailMemoryCache.put(cacheKey, bitmap)
+    return bitmap
+}
+
+private fun decodeSampledBitmap(openStream: () -> InputStream?): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    openStream()?.use { BitmapFactory.decodeStream(it, null, bounds) }
+
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+    var sampleSize = 1
+    while (
+        bounds.outWidth / (sampleSize * 2) >= 360 &&
+        bounds.outHeight / (sampleSize * 2) >= 240
+    ) {
+        sampleSize *= 2
+    }
+
+    val options = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.RGB_565
+        inDither = true
+    }
+    return openStream()?.use { BitmapFactory.decodeStream(it, null, options) }
+}
+
+private fun downloadThumbnailToCache(context: Context, imageUrl: String): File? {
+    val directory = File(context.cacheDir, "remote-thumbnails").apply { mkdirs() }
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest(imageUrl.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+    val target = File(directory, "$digest.jpg")
+    if (target.isFile && target.length() > 0L) return target
+
+    val temporary = File(directory, "$digest.tmp")
+    val connection = URL(imageUrl).openConnection() as? HttpURLConnection ?: return null
+    try {
+        connection.connectTimeout = 5000
+        connection.readTimeout = 5000
+        connection.instanceFollowRedirects = true
+        connection.connect()
+        if (connection.responseCode !in 200..299) return null
+        connection.inputStream.use { input ->
+            temporary.outputStream().use { output -> input.copyTo(output) }
+        }
+        if (temporary.length() <= 0L) {
+            temporary.delete()
+            return null
+        }
+        if (target.exists()) target.delete()
+        if (!temporary.renameTo(target)) {
+            temporary.copyTo(target, overwrite = true)
+            temporary.delete()
+        }
+        return target.takeIf { it.isFile && it.length() > 0L }
+    } finally {
+        connection.disconnect()
     }
 }
 
