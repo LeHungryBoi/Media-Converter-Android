@@ -463,7 +463,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                 if (selected != null) startConversion(selected)
                                 else startConversion(null)
                             },
-                            enabled = !converting && (
+                            enabled = !scanning && !converting && (
                                 selected != null || (videoUri != null && audioUri != null)
                             ),
                             modifier = Modifier.padding(end = 8.dp)
