@@ -21,7 +21,12 @@ jobs:
           gradle-version: '8.14.3'
       - name: Build debug APK
         run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
+      - name: Upload debug APK
+        id: apk
+        uses: actions/upload-artifact@v4
         with:
           name: media-converter-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Add APK download link to build summary
+        if: success()
+        run: echo "[Download debug APK](${{ steps.apk.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
