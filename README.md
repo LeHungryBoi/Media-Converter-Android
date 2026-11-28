@@ -11,11 +11,11 @@ A small Android app for combining PiliPlus DASH audio/video streams into a share
 ## Main workflow
 
 1. Launch the app. It automatically scans using the saved scan method.
-2. Browse the video feed with parsed titles, cover thumbnails, quality, resolution, and duration.
-3. Select a video and tap **合併選取的影片**.
+2. Browse the video feed, ordered newest first by the video folder's creation timestamp when available (otherwise its last-modified time), with parsed titles, cover thumbnails, quality, resolution, and duration.
+3. Select a video. The fixed **合併** action remains in the top-right corner while you scroll the feed.
 4. Share the MP4 immediately or use **另存檔案** to export it.
 
-Use the refresh action in the top bar to rescan. The scan method is configured once in **Settings**:
+The top bar keeps Settings on the far left, the tappable RAM dashboard beside it, and the merge action on the far right. Use the refresh action to rescan. The scan method is configured once in **Settings**:
 
 - **Root**: directly reads the default PiliPlus download path. This is the default mode.
 - **Android folder access**: select the PiliPlus download folder once through Android's folder picker. The persisted folder permission is reused on future launches.
