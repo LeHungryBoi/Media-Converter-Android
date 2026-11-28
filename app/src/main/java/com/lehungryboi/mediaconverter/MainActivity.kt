@@ -73,7 +73,8 @@ private data class MediaPair(
     val coverUrl: String? = null,
     val sourceSizeBytes: Long = 0L,
     val videoSkipBytes: Int = 0,
-    val audioSkipBytes: Int = 0
+    val audioSkipBytes: Int = 0,
+    val createdAtMillis: Long = 0L
 ) {
     val stableKey: String
         get() = videoPath ?: videoUri?.toString() ?: "$title|$detail"
@@ -279,12 +280,14 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             videoUri = uri
+            selected = null
             status = "已選擇影片來源。"
         }
     }
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             audioUri = uri
+            selected = null
             status = "已選擇音訊來源。"
         }
     }
@@ -423,22 +426,17 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = {
-                        Column {
-                            Text("Media Converter", fontWeight = FontWeight.Bold)
-                            Text(
-                                "v${BuildConfig.VERSION_NAME}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                    navigationIcon = {
+                        IconButton(onClick = { settingsOpen = true }) {
+                            Icon(Icons.Default.Settings, contentDescription = "設定")
                         }
                     },
-                    actions = {
+                    title = {
                         TextButton(
                             onClick = { memoryDialogOpen = true },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                         ) {
-                            Column(horizontalAlignment = Alignment.End) {
+                            Column(horizontalAlignment = Alignment.Start) {
                                 Text(
                                     "RAM ${formatBytes(memorySnapshot.processPssBytes)}",
                                     style = MaterialTheme.typography.labelMedium,
@@ -452,14 +450,25 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                 )
                             }
                         }
+                    },
+                    actions = {
                         IconButton(
                             onClick = { scanSavedSource() },
                             enabled = !scanning && !converting
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = "重新整理影片")
                         }
-                        IconButton(onClick = { settingsOpen = true }) {
-                            Icon(Icons.Default.Settings, contentDescription = "設定")
+                        Button(
+                            onClick = {
+                                if (selected != null) startConversion(selected)
+                                else startConversion(null)
+                            },
+                            enabled = !converting && (
+                                selected != null || (videoUri != null && audioUri != null)
+                            ),
+                            modifier = Modifier.padding(end = 8.dp)
+                        ) {
+                            Text(if (converting) "轉換中…" else "合併")
                         }
                     }
                 )
@@ -575,15 +584,6 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             }
                         }
                     }
-                    item {
-                        Button(
-                            onClick = { startConversion(selected) },
-                            modifier = Modifier.fillMaxWidth().height(54.dp),
-                            enabled = selected != null && !converting
-                        ) {
-                            Text(if (converting) "轉換中…" else "合併選取的影片")
-                        }
-                    }
                 }
 
                 item {
@@ -608,13 +608,6 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(if (audioUri == null) "選擇 audio.m4s / 音訊" else "已選擇音訊來源")
-                            }
-                            Button(
-                                onClick = { startConversion(null) },
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = videoUri != null && audioUri != null && !converting
-                            ) {
-                                Text("合併手動選取的檔案")
                             }
                         }
                     }
@@ -982,6 +975,10 @@ private fun scanPiliPlusWithRoot(context: Context): List<MediaPair> {
         .map { it.trim() }
         .filter { it.endsWith("/video.m4s") || it.endsWith("/audio.m4s") }
         .toList()
+    val videoDirectoryPaths = paths.mapNotNull { path ->
+        File(path).parentFile?.parentFile?.parentFile?.absolutePath
+    }.distinct()
+    val createdAtByDirectory = readRootDirectoryCreationTimes(videoDirectoryPaths)
     val thumbnailCache = mutableMapOf<String, ByteArray?>()
 
     return paths.groupBy { File(it).parent }.mapNotNull { (directory, members) ->
@@ -1020,9 +1017,11 @@ private fun scanPiliPlusWithRoot(context: Context): List<MediaPair> {
             coverUrl = presentation.coverUrl,
             sourceSizeBytes = stats.totalBytes,
             videoSkipBytes = stats.videoSkipBytes,
-            audioSkipBytes = stats.audioSkipBytes
+            audioSkipBytes = stats.audioSkipBytes,
+            createdAtMillis = cidDir.parentFile?.absolutePath
+                ?.let { createdAtByDirectory[it] } ?: 0L
         )
-    }.sortedWith(compareBy<MediaPair> { it.title.lowercase(Locale.ROOT) }.thenBy { it.detail })
+    }.let(::sortMediaPairsNewestFirst)
 }
 
 private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> {
@@ -1062,13 +1061,52 @@ private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> 
                                     coverUrl = presentation.coverUrl,
                                     sourceSizeBytes = sourceBytes,
                                     videoSkipBytes = detectM4sPrefixSkip(context, video.uri),
-                                    audioSkipBytes = detectM4sPrefixSkip(context, audio.uri)
+                                    audioSkipBytes = detectM4sPrefixSkip(context, audio.uri),
+                                    createdAtMillis = videoDir.lastModified().coerceAtLeast(0L)
                                 )
                             }
                         }
                 }
         }
-    return found.sortedWith(compareBy<MediaPair> { it.title.lowercase(Locale.ROOT) }.thenBy { it.detail })
+    return sortMediaPairsNewestFirst(found)
+}
+
+private fun sortMediaPairsNewestFirst(items: List<MediaPair>): List<MediaPair> =
+    items.sortedWith(
+        compareByDescending<MediaPair> { it.createdAtMillis }
+            .thenBy { it.title.lowercase(Locale.ROOT) }
+            .thenBy { it.detail }
+    )
+
+/**
+ * Read each video folder's filesystem birth time in one Root shell call.
+ * Filesystems that do not expose a birth time fall back to directory mtime.
+ */
+private fun readRootDirectoryCreationTimes(paths: List<String>): Map<String, Long> {
+    if (paths.isEmpty()) return emptyMap()
+    val command = buildString {
+        append("for dir in ")
+        append(paths.joinToString(" ") { shellQuote(it) })
+        append("; do ")
+        append("printf '%s|' \"\$dir\"; ")
+        append("stat -c '%W|%Y' -- \"\$dir\" 2>/dev/null || printf '0|0'; ")
+        append("printf '\\n'; ")
+        append("done")
+    }
+    val result = runRootCommand(command)
+    if (result.exitCode != 0 && result.output.isBlank()) return emptyMap()
+
+    return result.output.lineSequence().mapNotNull { line ->
+        val fields = line.split('|')
+        if (fields.size < 3) return@mapNotNull null
+        val path = fields[0]
+        val birthSeconds = fields[1].toLongOrNull() ?: 0L
+        val modifiedSeconds = fields[2].toLongOrNull() ?: 0L
+        val chosenSeconds = birthSeconds.takeIf { it > 0L } ?: modifiedSeconds
+        path.takeIf { it.isNotBlank() }?.let {
+            it to chosenSeconds.coerceAtLeast(0L).coerceAtMost(Long.MAX_VALUE / 1000L) * 1000L
+        }
+    }.toMap()
 }
 
 private fun readRootTextFileOrNull(path: String): String? {
