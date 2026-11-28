@@ -4,10 +4,9 @@ A small Android app for combining PiliPlus DASH audio/video streams into a share
 
 ## Current version
 
-- App version: **1.1.0**
-- Android version code: **2**
-- Versioned GitHub releases use tags such as `v1.1.0`.
-- The floating `latest` release always points to the newest successful debug build.
+- CI-generated app version: **`1.0.<GitHub Actions run number>`**
+- Android `versionCode` equals the GitHub Actions run number.
+- Each successful main-branch build is published as a versioned release (`v1.0.N`) and updates the floating `latest` release.
 
 ## Main workflow
 
@@ -39,15 +38,16 @@ Expected layout:
             audio.m4s
 ```
 
-The feed reads the title and cover URL from `entry.json`, prefers the local `cover.jpg`, and reads quality, resolution, and duration from the metadata files. Root mode copies cover images into the app cache for local display.
+The feed parses `entry.json` and `index.json` in memory. Thumbnails are decoded into an 8 MiB in-memory bitmap cache; local covers are read into memory and remote covers are fetched directly into memory. No thumbnail image is written to a cache file.
 
 ## Import and output
 
 - Android Storage Access Framework folder picker.
 - Manual video/audio file pickers.
-- Android Sharesheet for shared media files.
-
-Converted MP4 files are kept in the app's private `files/converted/` directory so they survive normal app restarts. Use Share for one-time sharing or Save As to export a copy to a public folder.
+- Source `.m4s` files are streamed to FFmpeg; the app does not stage duplicate input files.
+- The converted MP4 is kept in a seekable RAM-backed virtual file and shared through a temporary `content://` URI.
+- **Share** streams the RAM-backed result to the receiving app. **Save As** is the only path that writes the converted MP4 to persistent storage.
+- The RAM output is capped at 128 MiB. Sources above 64 MiB trigger a warning; sources above the hard cap are rejected. The in-memory result is lost when the app process is killed or the conversion is replaced.
 
 ## Build
 
@@ -67,4 +67,4 @@ Uses `dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.9`, a community-maintained FF
 
 - The Root scanner currently targets the fixed PiliPlus package path above.
 - Batch conversion, conversion cancellation, and a conversion history UI are not implemented yet.
-- Some M4S variants may need container-specific preprocessing. The app currently normalizes the known 9-byte cache prefix when detected, then reports FFmpeg diagnostics if remuxing fails.
+- Some M4S variants have a 9-byte private prefix. When detected, the stream skips those bytes without creating a normalized copy.
