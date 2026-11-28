@@ -1062,7 +1062,8 @@ private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> 
                                     sourceSizeBytes = sourceBytes,
                                     videoSkipBytes = detectM4sPrefixSkip(context, video.uri),
                                     audioSkipBytes = detectM4sPrefixSkip(context, audio.uri),
-                                    createdAtMillis = videoDir.lastModified().coerceAtLeast(0L)
+                                    createdAtMillis = videoDir.lastModified().takeIf { it > 0L }
+                                        ?: maxOf(video.lastModified(), audio.lastModified()).coerceAtLeast(0L)
                                 )
                             }
                         }
@@ -1089,7 +1090,7 @@ private fun readRootDirectoryCreationTimes(paths: List<String>): Map<String, Lon
         append(paths.joinToString(" ") { shellQuote(it) })
         append("; do ")
         append("printf '%s|' \"\$dir\"; ")
-        append("stat -c '%W|%Y' -- \"\$dir\" 2>/dev/null || printf '0|0'; ")
+        append("stat -c '%W|%Y' \"\$dir\" 2>/dev/null || printf '0|0'; ")
         append("printf '\\n'; ")
         append("done")
     }
