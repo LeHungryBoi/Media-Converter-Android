@@ -187,6 +187,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         )
     }
     var outputReady by remember { mutableStateOf(false) }
+    var outputSourceKey by remember { mutableStateOf<String?>(null) }
     var shareAfterConversion by remember { mutableStateOf(false) }
     var outputSizeBytes by remember { mutableStateOf(0L) }
     var outputName by remember { mutableStateOf("converted_video.mp4") }
@@ -332,6 +333,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
 
         converting = true
         outputReady = false
+        outputSourceKey = null
         outputSizeBytes = 0L
         val sessionId = RamOutputStore.createSession()
         outputSessionId = sessionId
@@ -393,6 +395,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     val resultSize = runCatching { RamOutputStore.size(sessionId) }.getOrDefault(0L)
                     if (success && resultSize > 0L) {
                         outputReady = true
+                        outputSourceKey = sourcePair?.stableKey ?: "incoming:${sourceVideoUri}|${sourceAudioUri}"
                         outputSizeBytes = resultSize
                         outputName = "${sourcePair?.title?.let(::safeFileName) ?: "converted_video"}.mp4"
                         RamOutputStore.setDisplayName(sessionId, outputName)
@@ -403,6 +406,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         }
                     } else {
                         shareAfterConversion = false
+                        outputSourceKey = null
                         RamOutputStore.requestReleaseAllForSession(sessionId)
                         if (outputSessionId == sessionId) outputSessionId = null
                         val log = session.allLogsAsString.orEmpty()
@@ -418,6 +422,10 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
             }
         }
     }
+    val activeSourceKey = selected?.stableKey
+        ?: if (videoUri != null && audioUri != null) "incoming:${videoUri}|${audioUri}" else null
+    val currentOutputReady = outputReady && activeSourceKey != null && outputSourceKey == activeSourceKey
+
     MaterialTheme(colorScheme = darkColorScheme()) {
         Scaffold(
             topBar = {
@@ -455,7 +463,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                     savePicker.launch(outputName)
                                 }
                             },
-                            enabled = outputReady && !converting
+                            enabled = currentOutputReady && !converting
                         ) {
                             Text("匯出")
                         }
@@ -467,11 +475,11 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         }
                         Button(
                             onClick = {
-                                if (outputReady) shareOutput()
+                                if (currentOutputReady) shareOutput()
                                 else startConversion(selected)
                             },
                             enabled = !scanning && !converting && (
-                                outputReady || selected != null || (videoUri != null && audioUri != null)
+                                currentOutputReady || selected != null || (videoUri != null && audioUri != null)
                             ),
                             modifier = Modifier.padding(end = 8.dp)
                         ) {
@@ -480,7 +488,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             Text(
                                 when {
                                     converting -> "合併中…"
-                                    outputReady -> "分享"
+                                    currentOutputReady -> "分享"
                                     else -> "合併分享"
                                 }
                             )
@@ -574,7 +582,11 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                 }
                                 RadioButton(
                                     selected = selected == pair,
-                                    onClick = { selected = pair }
+                                    enabled = !converting,
+                                    onClick = {
+                                        if (selected?.stableKey != pair.stableKey) status = ""
+                                        selected = pair
+                                    }
                                 )
                             }
                         }
@@ -594,7 +606,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     }
                 }
 
-                if (outputReady) {
+                if (currentOutputReady) {
                     item(key = "conversion-output") {
                         Card {
                             Column(
@@ -619,7 +631,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     }
                 }
 
-                if (pairs.isNotEmpty() && !scanning && !converting && !outputReady && status.isNotBlank()) {
+                if (pairs.isNotEmpty() && !scanning && !converting && !currentOutputReady && status.isNotBlank()) {
                     item(key = "scan-or-error-status") {
                         Text(
                             status,
@@ -678,6 +690,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             val released = RamOutputStore.requestReleaseAll()
                             outputSessionId = null
                             outputReady = false
+                            outputSourceKey = null
                             outputSizeBytes = 0L
                             status = if (released.openDescriptors > 0) {
                                 "已要求釋放影片 RAM；仍有 ${released.activeReaders} 個讀取連線，會在它們關閉後自動回收。"
