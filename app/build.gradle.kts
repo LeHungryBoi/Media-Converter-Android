@@ -5,6 +5,10 @@ plugins {
 }
 val stableDebugKeystore = file("debug.keystore")
 
+// CI injects the GitHub Actions run number so the APK version always matches its build.
+val configuredVersionCode = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull() ?: 1
+val configuredVersionName = providers.gradleProperty("appVersionName").orNull ?: "1.0.1"
+
 android {
     namespace = "com.lehungryboi.mediaconverter"
     buildFeatures { buildConfig = true }
@@ -13,8 +17,8 @@ android {
         applicationId = "com.lehungryboi.mediaconverter"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = configuredVersionCode
+        versionName = configuredVersionName
     }
     signingConfigs {
         if (stableDebugKeystore.exists()) {
