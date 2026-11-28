@@ -345,6 +345,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         outputReady = true
                         outputSizeBytes = resultSize
                         outputName = "${sourcePair?.title?.let(::safeFileName) ?: "converted_video"}.mp4"
+                        RamOutputStore.setDisplayName(outputName)
                         status = "轉換完成：${formatBytes(resultSize)}。目前只存在 RAM，匯出或分享都不會先建立 App 內的影片副本。"
                     } else {
                         RamOutputStore.reset()
