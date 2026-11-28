@@ -575,7 +575,6 @@ private fun scanPiliPlusWithRoot(context: Context): List<MediaPair> {
             indexJson = readRootTextFileOrNull(File(qualityDir, "index.json").absolutePath),
             fallbackTitle = videoId,
             quality = quality,
-            sourceLabel = "Root"
         )
         val thumbnailKey = cidDir.absolutePath
         val thumbnail = if (thumbnailCache.containsKey(thumbnailKey)) {
@@ -632,7 +631,6 @@ private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> 
                                     indexJson = indexJson,
                                     fallbackTitle = videoDir.name.orEmpty(),
                                     quality = qualityDir.name.orEmpty(),
-                                    sourceLabel = "資料夾"
                                 )
                                 found += MediaPair(
                                     title = presentation.title,
@@ -665,8 +663,7 @@ private fun parseMediaPresentation(
     entryJson: String?,
     indexJson: String?,
     fallbackTitle: String,
-    quality: String,
-    sourceLabel: String
+    quality: String
 ): MediaPresentation {
     val entry = entryJson?.let { runCatching { JSONObject(it) }.getOrNull() }
     val index = indexJson?.let { runCatching { JSONObject(it) }.getOrNull() }
@@ -691,7 +688,6 @@ private fun parseMediaPresentation(
         add(qualityLabel)
         if (width > 0 && height > 0) add("${width}×$height")
         if (duration != null) add(formatDuration(duration))
-        add(sourceLabel)
     }.joinToString(" · ")
 
     val coverUrl = entry?.optString("cover")
