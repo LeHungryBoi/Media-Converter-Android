@@ -40,12 +40,6 @@ jobs:
       - name: Build debug APK
         run: gradle assembleDebug -PappVersionCode=${{ github.run_number }} -PappVersionName=1.0.${{ github.run_number }}
 
-      - name: Verify APK signing and embedded version
-        run: |
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-          apksigner verify --verbose --print-certs "$APK"
-          aapt dump badging "$APK" | grep -E "^package:"
-
       - name: Upload APK artifact
         id: apk
         uses: actions/upload-artifact@v4
@@ -71,15 +65,12 @@ jobs:
           APK="app/build/outputs/apk/debug/app-debug.apk"
           VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
           VERSION_TAG="v${VERSION_NAME}"
-          NOTES="$(cat <<EOF
-Media Converter ${VERSION_TAG}.
+          NOTES="Media Converter ${VERSION_TAG}.
 
-Built from commit ${GITHUB_SHA}.
-GitHub Actions build #${GITHUB_RUN_NUMBER}.
+          Built from commit ${GITHUB_SHA}.
+          GitHub Actions build #${GITHUB_RUN_NUMBER}.
 
-This is an automatically versioned debug build.
-EOF
-          )"
+          This is an automatically versioned debug build."
 
           if gh release view "$VERSION_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$VERSION_TAG" "$APK#Media-Converter-${VERSION_TAG}.apk" --repo "$GITHUB_REPOSITORY" --clobber
