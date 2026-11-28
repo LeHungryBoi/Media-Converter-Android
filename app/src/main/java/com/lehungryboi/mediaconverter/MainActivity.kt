@@ -711,7 +711,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
 @Composable
 private fun MediaThumbnail(pair: MediaPair, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val cacheKey = remember(pair.coverFile, pair.coverUri, pair.coverUrl) {
+    val cacheKey = remember(pair.coverBytes, pair.coverUri, pair.coverUrl) {
         when {
             pair.coverBytes != null -> "bytes:${System.identityHashCode(pair.coverBytes)}"
             pair.coverUri != null -> "uri:${pair.coverUri}"
