@@ -1,36 +1,51 @@
 # Media Converter for Android
 
-A small Android app for combining separate DASH audio/video files into a shareable MP4.
+A small Android app for combining PiliPlus DASH audio/video streams into a shareable MP4.
+
+## Current version
+
+- App version: **1.1.0**
+- Android version code: **2**
+- Versioned GitHub releases use tags such as `v1.1.0`.
+- The floating `latest` release always points to the newest successful debug build.
 
 ## Main workflow
 
-1. Tap **Root 掃描 PiliPlus 下載**.
-2. Grant Media Converter superuser access in Magisk / KernelSU.
-3. Select a detected video and quality level.
-4. Tap **合併選取的影片**.
-5. Share the MP4 immediately or use **另存檔案** to export it.
+1. Launch the app. It automatically scans using the saved scan method.
+2. Browse the video feed with parsed titles, cover thumbnails, quality, resolution, and duration.
+3. Select a video and tap **合併選取的影片**.
+4. Share the MP4 immediately or use **另存檔案** to export it.
 
-The default root scanner targets:
+Use the refresh action in the top bar to rescan. The scan method is configured once in **Settings**:
+
+- **Root**: directly reads the default PiliPlus download path. This is the default mode.
+- **Android folder access**: select the PiliPlus download folder once through Android's folder picker. The persisted folder permission is reused on future launches.
+
+The default root path is:
 
 `/storage/emulated/0/Android/data/com.example.piliplus/files/download/`
 
 Expected layout:
 
 ```text
-<download>/<video_id>/c_<cid>/<quality_id>/
-    video.m4s
-    audio.m4s
+<download>/<video_id>/
+    entry.json
+    c_<cid>/
+        cover.jpg
+        entry.json
+        <quality_id>/
+            index.json
+            video.m4s
+            audio.m4s
 ```
 
-The scanner pairs files within each quality directory. It uses root only to list and copy the selected M4S files into the app's private files directory. FFmpeg then remuxes them with stream copy; it does not re-encode audio or video.
+The feed reads the title and cover URL from `entry.json`, prefers the local `cover.jpg`, and reads quality, resolution, and duration from the metadata files. Root mode copies cover images into the app cache for local display.
 
-## Other import options
+## Import and output
 
-- Android Storage Access Framework folder picker (only for folders Android allows the app to access).
+- Android Storage Access Framework folder picker.
 - Manual video/audio file pickers.
 - Android Sharesheet for shared media files.
-
-## Output
 
 Converted MP4 files are kept in the app's private `files/converted/` directory so they survive normal app restarts. Use Share for one-time sharing or Save As to export a copy to a public folder.
 
@@ -50,6 +65,6 @@ Uses `dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.9`, a community-maintained FF
 
 ## Current limitations
 
-- The root scanner currently uses the fixed PiliPlus package path above.
-- Metadata parsing, cover thumbnails, batch conversion, conversion cancellation, and a conversion history UI are not implemented yet.
-- Some M4S variants may need container-specific preprocessing. The app currently passes the source streams directly to FFmpeg and reports its diagnostic log if remuxing fails.
+- The Root scanner currently targets the fixed PiliPlus package path above.
+- Batch conversion, conversion cancellation, and a conversion history UI are not implemented yet.
+- Some M4S variants may need container-specific preprocessing. The app currently normalizes the known 9-byte cache prefix when detected, then reports FFmpeg diagnostics if remuxing fails.
