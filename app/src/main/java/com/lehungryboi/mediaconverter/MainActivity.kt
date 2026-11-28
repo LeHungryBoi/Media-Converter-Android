@@ -1070,13 +1070,11 @@ private data class RootMediaStats(
 )
 
 private fun readRootMediaStats(videoPath: String, audioPath: String): RootMediaStats {
-    val command = """
-        for f in ${shellQuote(videoPath)} ${shellQuote(audioPath)}; do
-            size=\$(stat -c %s -- "\$f" 2>/dev/null || echo 0)
-            prefix=\$(head -c 17 -- "\$f" 2>/dev/null | base64 | tr -d '\\n')
-            printf '%s|%s\\n' "\$size" "\$prefix"
-        done
-    """.trimIndent()
+    val command =
+        "for f in ${shellQuote(videoPath)} ${shellQuote(audioPath)}; do " +
+            "size=\$(stat -c %s -- \"\$f\" 2>/dev/null || echo 0); " +
+            "prefix=\$(head -c 17 -- \"\$f\" 2>/dev/null | base64 | tr -d '\\n'); " +
+            "printf '%s|%s\\n' \"\$size\" \"\$prefix\"; done"
     val lines = runRootCommand(command).output.lineSequence().map { it.trim() }.toList()
     fun parse(index: Int): Pair<Long, Int> {
         val fields = lines.getOrNull(index)?.split("|", limit = 2) ?: return 0L to 0
