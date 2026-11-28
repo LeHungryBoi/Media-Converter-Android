@@ -10,11 +10,11 @@ A small Android app for combining PiliPlus DASH audio/video streams into a share
 
 ## CI and rolling downloads
 
-- Every pushed commit runs the build and updates one rolling GitHub Release for its branch. APKs are distributed from **Releases**, not Actions Artifacts.
+- Every push runs the build. Each successful build refreshes one rolling GitHub Release for its branch. APKs are distributed from **Releases**, not Actions Artifacts.
 - Pushes to `main` update the stable **latest** Release: [Download latest APK](https://github.com/LeHungryBoi/Media-Converter-Android/releases/download/latest/app-debug.apk).
 - Pushes to any other branch update that branch's own GitHub Release, marked **Pre-release**. Each successful publish moves the branch tag to the current commit, deletes and recreates the Release, then uploads the new APK. The tag-based download URL stays the same, while the source-code archives and published date refresh to match the new commit.
 - Pull requests run validation but do not publish a Release.
-- The APK still carries a build version derived from the Actions run number; only the Release slot and download URL stay rolling.
+- The APK still carries a build version derived from the Actions run number; the branch tag and download URL remain stable while the Release publication is refreshed.
 - Previously published `v1.0.N` releases remain as historical builds. They are not changed by the rolling workflow.
 
 ## Main workflow
