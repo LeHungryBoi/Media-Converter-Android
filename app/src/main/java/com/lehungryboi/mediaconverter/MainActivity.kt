@@ -218,8 +218,11 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         copyUriToFile(context, requireNotNull(sourceAudioUri), audioInput)
                     }
 
-                    val output = File(dir, "media_$stamp.mp4")
-                    Triple(videoInput, audioInput, output)
+                    val normalizedVideo = normalizeM4sIfNeeded(videoInput)
+                    val normalizedAudio = normalizeM4sIfNeeded(audioInput)
+                    val outputStem = sourcePair?.title?.let(::safeFileName) ?: "converted_video"
+                    val output = File(dir, "${outputStem}_$stamp.mp4")
+                    Triple(normalizedVideo, normalizedAudio, output)
                 }
             }
 
@@ -553,6 +556,47 @@ private fun classifyIncomingUris(context: Context, intent: Intent?): Pair<Uri?, 
 private fun copyUriToFile(context: Context, uri: Uri, target: File) {
     val input = context.contentResolver.openInputStream(uri) ?: error("無法開啟來源檔案")
     input.use { source -> target.outputStream().use { source.copyTo(it) } }
+}
+
+/*
+ * Some Bilibili M4S cache variants prepend a 9-byte private header before
+ * the first ISO-BMFF box. Only remove it when the box signature is detected
+ * exactly at byte 13 and not at the normal byte-4 position.
+ */
+private fun normalizeM4sIfNeeded(input: File): File {
+    val boxTypes = setOf("ftyp", "styp", "moof", "sidx", "free")
+    val skipPrefix = java.io.RandomAccessFile(input, "r").use { file ->
+        if (file.length() < 17L) return@use false
+        val normal = ByteArray(4)
+        val shifted = ByteArray(4)
+        file.seek(4L)
+        file.readFully(normal)
+        file.seek(13L)
+        file.readFully(shifted)
+        val normalType = normal.toString(Charsets.US_ASCII)
+        val shiftedType = shifted.toString(Charsets.US_ASCII)
+        normalType !in boxTypes && shiftedType in boxTypes
+    }
+    if (!skipPrefix) return input
+
+    val normalized = File(input.parentFile, input.nameWithoutExtension + "_normalized.m4s")
+    java.io.FileInputStream(input).use { source ->
+        var remaining = 9L
+        while (remaining > 0L) {
+            val skipped = source.skip(remaining)
+            if (skipped <= 0L) error("無法略過 M4S 私有標頭")
+            remaining -= skipped
+        }
+        normalized.outputStream().use { destination -> source.copyTo(destination) }
+    }
+    return normalized
+}
+
+private fun safeFileName(value: String): String {
+    val cleaned = value.replace(Regex("[\\\\/:*?\\\"<>|]"), "_")
+        .trim()
+        .take(80)
+    return cleaned.ifBlank { "converted_video" }
 }
 
 private fun copyRootFileToApp(sourcePath: String, target: File) {
