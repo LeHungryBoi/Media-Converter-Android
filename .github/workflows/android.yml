@@ -1,32 +1,68 @@
 name: Android CI
+
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
 permissions:
-  contents: read
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14.3'
+
       - name: Build debug APK
         run: gradle assembleDebug
-      - name: Upload debug APK
+
+      - name: Upload APK artifact
         id: apk
         uses: actions/upload-artifact@v4
         with:
           name: media-converter-debug
           path: app/build/outputs/apk/debug/app-debug.apk
-      - name: Add APK download link to build summary
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Add APK artifact link to build summary
         if: success()
-        run: echo "[Download debug APK](${{ steps.apk.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
+        run: echo "[Download APK artifact](${{ steps.apk.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish or update GitHub Release
+        if: success() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          TAG="latest"
+          NOTES="Automated debug APK built from commit ${GITHUB_SHA}. Build #${GITHUB_RUN_NUMBER}.\n\nThis is a debug build, not a signed production release."
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK#Media-Converter-debug.apk" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "Media Converter - Latest Debug Build" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" "$APK#Media-Converter-debug.apk" --repo "$GITHUB_REPOSITORY" --title "Media Converter - Latest Debug Build" --notes "$NOTES" --target "$GITHUB_SHA" --latest
+          fi
+
+      - name: Add Release download link to build summary
+        if: success() && github.event_name != 'pull_request'
+        run: echo "[Download APK from GitHub Releases](https://github.com/${{ github.repository }}/releases/tag/latest)" >> "$GITHUB_STEP_SUMMARY"
