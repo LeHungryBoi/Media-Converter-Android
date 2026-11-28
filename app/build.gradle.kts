@@ -48,7 +48,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.documentfile:documentfile:1.1.0")
     implementation("androidx.core:core-ktx:1.17.0")
-    implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.9")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
