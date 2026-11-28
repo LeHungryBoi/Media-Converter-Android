@@ -1,7 +1,9 @@
 package com.lehungryboi.mediaconverter
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -18,6 +20,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.*
@@ -40,8 +44,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -60,7 +66,26 @@ private data class MediaPair(
     val coverUri: Uri? = null,
     val coverFile: File? = null,
     val coverUrl: String? = null
-)
+) {
+    val stableKey: String
+        get() = videoPath ?: videoUri?.toString() ?: "$title|$detail"
+}
+
+private const val PREFS_NAME = "media_converter_settings"
+private const val PREF_SCAN_MODE = "scan_mode"
+private const val PREF_SCAN_FOLDER_URI = "scan_folder_uri"
+private const val SCAN_MODE_ROOT = "root"
+private const val SCAN_MODE_FOLDER = "folder"
+
+private object ThumbnailMemoryCache {
+    private val cache = object : LruCache<String, Bitmap>(8 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+    fun put(key: String, bitmap: Bitmap) { cache.put(key, bitmap) }
+}
 
 private data class MediaPresentation(
     val title: String,
@@ -82,6 +107,9 @@ class MainActivity : ComponentActivity() {
 private fun MediaConverterScreen(initialIntent: Intent?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val preferences = remember(context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
     var pairs by remember { mutableStateOf(emptyList<MediaPair>()) }
     var selected by remember { mutableStateOf<MediaPair?>(null) }
     val incoming = remember(initialIntent) { classifyIncomingUris(context, initialIntent) }
@@ -89,41 +117,66 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     var audioUri by remember { mutableStateOf(incoming.second) }
     var scanning by remember { mutableStateOf(false) }
     var converting by remember { mutableStateOf(false) }
+    var settingsOpen by remember { mutableStateOf(false) }
+    var scanMode by remember {
+        mutableStateOf(preferences.getString(PREF_SCAN_MODE, SCAN_MODE_ROOT) ?: SCAN_MODE_ROOT)
+    }
+    var scanFolderUri by remember {
+        mutableStateOf(preferences.getString(PREF_SCAN_FOLDER_URI, null)?.let(Uri::parse))
+    }
     var status by remember {
         mutableStateOf(
             if (incoming.first != null || incoming.second != null) {
                 "已接收分享檔案。確認兩個來源後即可合併。"
             } else {
-                "使用 Root 掃描 PiliPlus 下載目錄，或手動選取影音檔案。"
+                "正在載入影片…"
             }
         )
     }
     var outputFile by remember { mutableStateOf<File?>(null) }
     var outputName by remember { mutableStateOf("converted_video.mp4") }
 
-    fun scanWithRoot() {
+    fun scanSavedSource() {
         if (scanning || converting) return
+        val activeMode = scanMode
+        val activeFolder = scanFolderUri
+        if (activeMode == SCAN_MODE_FOLDER && activeFolder == null) {
+            status = "請先到設定選擇 PiliPlus 下載資料夾。"
+            settingsOpen = true
+            return
+        }
+
         scanning = true
-        pairs = emptyList()
-        selected = null
-        status = "正在請求 Root 權限並掃描 PiliPlus…"
+        status = if (pairs.isEmpty()) "正在掃描影片…" else "正在更新影片列表…"
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { scanPiliPlusWithRoot(context) }
+                runCatching {
+                    if (activeMode == SCAN_MODE_ROOT) {
+                        scanPiliPlusWithRoot(context)
+                    } else {
+                        scanPiliPlusFolder(context, requireNotNull(activeFolder))
+                    }
+                }
             }
             scanning = false
             result.onSuccess { found ->
                 pairs = found
-                selected = found.firstOrNull()
+                selected = selected?.let { current ->
+                    found.firstOrNull { it.stableKey == current.stableKey }
+                } ?: found.firstOrNull()
                 status = if (found.isEmpty()) {
-                    "Root 掃描成功，但目錄中沒有找到完整的 video.m4s + audio.m4s 配對。"
+                    "沒有找到可合併的影片。確認 PiliPlus 下載目錄裡有完整的音訊與影片檔案。"
                 } else {
-                    "Root 掃描完成，找到 ${found.size} 組影音。"
+                    "已載入 ${found.size} 部影片。"
                 }
             }.onFailure { error ->
-                status = "Root 掃描失敗：${error.message ?: error.javaClass.simpleName}"
+                status = "掃描失敗：${error.message ?: error.javaClass.simpleName}"
             }
         }
+    }
+
+    LaunchedEffect(Unit) {
+        if (incoming.first == null && incoming.second == null) scanSavedSource()
     }
 
     fun shareOutput() {
@@ -145,25 +198,14 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             }
-            scanning = true
-            status = "正在掃描選取的資料夾…"
-            scope.launch {
-                val result = withContext(Dispatchers.IO) {
-                    runCatching { scanPiliPlusFolder(context, treeUri) }
-                }
-                scanning = false
-                result.onSuccess { found ->
-                    pairs = found
-                    selected = found.firstOrNull()
-                    status = if (found.isEmpty()) {
-                        "沒有找到可合併的 video.m4s + audio.m4s。"
-                    } else {
-                        "找到 ${found.size} 組可合併的影音。"
-                    }
-                }.onFailure {
-                    status = "資料夾掃描失敗：${it.message ?: "未知錯誤"}"
-                }
-            }
+            scanFolderUri = treeUri
+            scanMode = SCAN_MODE_FOLDER
+            preferences.edit()
+                .putString(PREF_SCAN_FOLDER_URI, treeUri.toString())
+                .putString(PREF_SCAN_MODE, SCAN_MODE_FOLDER)
+                .apply()
+            settingsOpen = false
+            scanSavedSource()
         }
     }
 
