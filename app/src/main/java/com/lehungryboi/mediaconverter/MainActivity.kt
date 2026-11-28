@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -20,12 +21,16 @@ import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
+import coil.compose.AsyncImage
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +40,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import org.json.JSONObject
 
 private const val PILIPLUS_DOWNLOAD_DIR =
     "/storage/emulated/0/Android/data/com.example.piliplus/files/download"
@@ -45,7 +51,16 @@ private data class MediaPair(
     val videoUri: Uri? = null,
     val audioUri: Uri? = null,
     val videoPath: String? = null,
-    val audioPath: String? = null
+    val audioPath: String? = null,
+    val coverUri: Uri? = null,
+    val coverFile: File? = null,
+    val coverUrl: String? = null
+)
+
+private data class MediaPresentation(
+    val title: String,
+    val detail: String,
+    val coverUrl: String?
 )
 
 private data class RootCommandResult(val exitCode: Int, val output: String)
@@ -89,7 +104,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         status = "正在請求 Root 權限並掃描 PiliPlus…"
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { scanPiliPlusWithRoot() }
+                runCatching { scanPiliPlusWithRoot(context) }
             }
             scanning = false
             result.onSuccess { found ->
@@ -338,14 +353,51 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             )
                         ) {
                             Row(
-                                Modifier.fillMaxWidth().padding(14.dp),
+                                Modifier.fillMaxWidth().padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Default.VideoFile, contentDescription = null)
+                                Box(
+                                    Modifier
+                                        .width(116.dp)
+                                        .height(78.dp)
+                                        .clip(MaterialTheme.shapes.medium)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    val thumbnailModel: Any? = pair.coverFile ?: pair.coverUri ?: pair.coverUrl
+                                    if (thumbnailModel != null) {
+                                        AsyncImage(
+                                            model = thumbnailModel,
+                                            contentDescription = "影片縮圖",
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentScale = ContentScale.Crop
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Default.VideoFile,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
                                 Spacer(Modifier.width(12.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(pair.title, fontWeight = FontWeight.Medium)
-                                    Text(pair.detail, style = MaterialTheme.typography.bodySmall)
+                                Column(
+                                    Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Text(
+                                        pair.title,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        pair.detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                                 RadioButton(
                                     selected = selected == pair,
@@ -440,7 +492,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     }
 }
 
-private fun scanPiliPlusWithRoot(): List<MediaPair> {
+private fun scanPiliPlusWithRoot(context: Context): List<MediaPair> {
     val root = PILIPLUS_DOWNLOAD_DIR
     val identity = runRootCommand("id")
     check(identity.exitCode == 0 && identity.output.contains("uid=0")) {
@@ -464,20 +516,53 @@ private fun scanPiliPlusWithRoot(): List<MediaPair> {
         .map { it.trim() }
         .filter { it.endsWith("/video.m4s") || it.endsWith("/audio.m4s") }
         .toList()
+    val thumbnailDir = File(context.cacheDir, "piliplus-thumbnails").apply { mkdirs() }
+    val thumbnailCache = mutableMapOf<String, File?>()
 
     return paths.groupBy { File(it).parent }.mapNotNull { (directory, members) ->
         val video = members.firstOrNull { it.endsWith("/video.m4s") } ?: return@mapNotNull null
         val audio = members.firstOrNull { it.endsWith("/audio.m4s") } ?: return@mapNotNull null
-        val quality = File(directory).name
-        val cid = File(directory).parentFile?.name.orEmpty()
-        val videoId = File(directory).parentFile?.parentFile?.name.orEmpty()
-        MediaPair(
-            title = "$videoId · $cid",
-            detail = "畫質 ID $quality · Root 直接讀取",
-            videoPath = video,
-            audioPath = audio
+        val qualityDir = File(directory)
+        val cidDir = qualityDir.parentFile ?: return@mapNotNull null
+        val videoId = cidDir.parentFile?.name.orEmpty()
+        val cid = cidDir.name.removePrefix("c_")
+        val quality = qualityDir.name
+
+        val presentation = parseMediaPresentation(
+            entryJson = readRootTextFileOrNull(File(cidDir, "entry.json").absolutePath),
+            indexJson = readRootTextFileOrNull(File(qualityDir, "index.json").absolutePath),
+            fallbackTitle = videoId,
+            quality = quality,
+            sourceLabel = "Root"
         )
-    }.sortedBy { it.title }
+        val thumbnailKey = cidDir.absolutePath
+        val thumbnail = if (thumbnailCache.containsKey(thumbnailKey)) {
+            thumbnailCache[thumbnailKey]
+        } else {
+            val sourceCover = File(cidDir, "cover.jpg")
+            val targetCover = File(
+                thumbnailDir,
+                "${safeFileName(videoId)}_${safeFileName(cid)}.jpg"
+            )
+            val copied = if (runRootCommand("test -f ${shellQuote(sourceCover.absolutePath)}").exitCode == 0) {
+                runCatching {
+                    copyRootFileToApp(sourceCover.absolutePath, targetCover)
+                    targetCover.takeIf { it.exists() && it.length() > 0L }
+                }.getOrNull()
+            } else null
+            thumbnailCache[thumbnailKey] = copied
+            copied
+        }
+
+        MediaPair(
+            title = presentation.title,
+            detail = presentation.detail,
+            videoPath = video,
+            audioPath = audio,
+            coverFile = thumbnail,
+            coverUrl = presentation.coverUrl
+        )
+    }.sortedWith(compareBy<MediaPair> { it.title.lowercase(Locale.ROOT) }.thenBy { it.detail })
 }
 
 private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> {
@@ -489,23 +574,95 @@ private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> 
             videoDir.listFiles()
                 .filter { it.isDirectory && it.name.orEmpty().startsWith("c_") }
                 .forEach { cidDir ->
+                    val entryFile = cidDir.findFile("entry.json")
+                    val coverFile = cidDir.findFile("cover.jpg")
+                    val entryJson = entryFile?.let { readDocumentText(context, it) }
                     cidDir.listFiles()
                         .filter { it.isDirectory && it.name.orEmpty().matches(Regex("\\d+")) }
                         .forEach { qualityDir ->
                             val video = qualityDir.findFile("video.m4s")
                             val audio = qualityDir.findFile("audio.m4s")
                             if (video != null && audio != null && video.isFile && audio.isFile) {
+                                val indexJson = qualityDir.findFile("index.json")
+                                    ?.let { readDocumentText(context, it) }
+                                val presentation = parseMediaPresentation(
+                                    entryJson = entryJson,
+                                    indexJson = indexJson,
+                                    fallbackTitle = videoDir.name.orEmpty(),
+                                    quality = qualityDir.name.orEmpty(),
+                                    sourceLabel = "資料夾"
+                                )
                                 found += MediaPair(
-                                    title = "${videoDir.name} · ${cidDir.name}",
-                                    detail = "畫質 ID ${qualityDir.name} · SAF",
+                                    title = presentation.title,
+                                    detail = presentation.detail,
                                     videoUri = video.uri,
-                                    audioUri = audio.uri
+                                    audioUri = audio.uri,
+                                    coverUri = coverFile?.uri,
+                                    coverUrl = presentation.coverUrl
                                 )
                             }
                         }
                 }
         }
-    return found
+    return found.sortedWith(compareBy<MediaPair> { it.title.lowercase(Locale.ROOT) }.thenBy { it.detail })
+}
+
+private fun readRootTextFileOrNull(path: String): String? {
+    val result = runRootCommand("cat -- ${shellQuote(path)}")
+    return result.output.takeIf { result.exitCode == 0 && it.isNotBlank() }
+}
+
+private fun readDocumentText(context: Context, document: DocumentFile): String? =
+    runCatching {
+        context.contentResolver.openInputStream(document.uri)
+            ?.bufferedReader()
+            ?.use { it.readText() }
+    }.getOrNull()
+
+private fun parseMediaPresentation(
+    entryJson: String?,
+    indexJson: String?,
+    fallbackTitle: String,
+    quality: String,
+    sourceLabel: String
+): MediaPresentation {
+    val entry = entryJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+    val index = indexJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+    val page = entry?.optJSONObject("page_data")
+    val title = listOf(
+        entry?.optString("title"),
+        page?.optString("part"),
+        entry?.optString("download_subtitle")
+    ).firstOrNull { !it.isNullOrBlank() && !it.equals("null", ignoreCase = true) }
+        ?: fallbackTitle
+
+    val qualityLabel = entry?.optString("quality_pithy_description")
+        ?.takeIf { !it.isNullOrBlank() && !it.equals("null", ignoreCase = true) }
+        ?: "畫質 ID $quality"
+    val videoInfo = index?.optJSONArray("video")?.optJSONObject(0)
+    val width = videoInfo?.optInt("width", 0) ?: 0
+    val height = videoInfo?.optInt("height", 0) ?: 0
+    val duration = index?.optInt("duration", 0)?.takeIf { it > 0 }
+        ?: entry?.optInt("total_time_milli", 0)?.div(1000)?.takeIf { it > 0 }
+
+    val details = buildList {
+        add(qualityLabel)
+        if (width > 0 && height > 0) add("${width}×$height")
+        if (duration != null) add(formatDuration(duration))
+        add(sourceLabel)
+    }.joinToString(" · ")
+
+    val coverUrl = entry?.optString("cover")
+        ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+
+    return MediaPresentation(title = title, detail = details, coverUrl = coverUrl)
+}
+
+private fun formatDuration(totalSeconds: Int): String {
+    val minutes = totalSeconds / 60
+    val seconds = totalSeconds % 60
+    return if (minutes > 0) String.format(Locale.US, "%d:%02d", minutes, seconds)
+    else String.format(Locale.US, "0:%02d", seconds)
 }
 
 private fun classifyIncomingUris(context: Context, intent: Intent?): Pair<Uri?, Uri?> {
