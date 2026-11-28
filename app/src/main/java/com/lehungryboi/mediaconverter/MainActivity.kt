@@ -3,7 +3,6 @@ package com.lehungryboi.mediaconverter
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
-import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -714,7 +713,7 @@ private fun MediaThumbnail(pair: MediaPair, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val cacheKey = remember(pair.coverFile, pair.coverUri, pair.coverUrl) {
         when {
-            pair.coverBytes != null -> "bytes:${pair.stableKey}"
+            pair.coverBytes != null -> "bytes:${System.identityHashCode(pair.coverBytes)}"
             pair.coverUri != null -> "uri:${pair.coverUri}"
             else -> "url:${pair.coverUrl.orEmpty()}"
         }
@@ -829,8 +828,7 @@ private fun scanPiliPlusWithRoot(context: Context): List<MediaPair> {
         .map { it.trim() }
         .filter { it.endsWith("/video.m4s") || it.endsWith("/audio.m4s") }
         .toList()
-    val thumbnailDir = File(context.cacheDir, "piliplus-thumbnails").apply { mkdirs() }
-    val thumbnailCache = mutableMapOf<String, File?>()
+    val thumbnailCache = mutableMapOf<String, ByteArray?>()
 
     return paths.groupBy { File(it).parent }.mapNotNull { (directory, members) ->
         val video = members.firstOrNull { it.endsWith("/video.m4s") } ?: return@mapNotNull null
@@ -847,32 +845,28 @@ private fun scanPiliPlusWithRoot(context: Context): List<MediaPair> {
             fallbackTitle = videoId,
             quality = quality,
         )
-        val thumbnailKey = cidDir.absolutePath
-        val thumbnail = if (thumbnailCache.containsKey(thumbnailKey)) {
-            thumbnailCache[thumbnailKey]
+
+        val coverKey = cidDir.absolutePath
+        val coverBytes = if (thumbnailCache.containsKey(coverKey)) {
+            thumbnailCache[coverKey]
         } else {
-            val sourceCover = File(cidDir, "cover.jpg")
-            val targetCover = File(
-                thumbnailDir,
-                "${safeFileName(videoId)}_${safeFileName(cid)}.jpg"
-            )
-            val copied = if (runRootCommand("test -f ${shellQuote(sourceCover.absolutePath)}").exitCode == 0) {
-                runCatching {
-                    copyRootFileToApp(sourceCover.absolutePath, targetCover)
-                    targetCover.takeIf { it.exists() && it.length() > 0L }
-                }.getOrNull()
-            } else null
-            thumbnailCache[thumbnailKey] = copied
-            copied
+            val loaded = readRootBinaryFileOrNull(File(cidDir, "cover.jpg").absolutePath)
+            thumbnailCache[coverKey] = loaded
+            loaded
         }
 
+        val stats = readRootMediaStats(video, audio)
+        val detail = appendFileSize(presentation.detail, stats.totalBytes)
         MediaPair(
             title = presentation.title,
-            detail = presentation.detail,
+            detail = detail,
             videoPath = video,
             audioPath = audio,
-            coverFile = thumbnail,
-            coverUrl = presentation.coverUrl
+            coverBytes = coverBytes,
+            coverUrl = presentation.coverUrl,
+            sourceSizeBytes = stats.totalBytes,
+            videoSkipBytes = stats.videoSkipBytes,
+            audioSkipBytes = stats.audioSkipBytes
         )
     }.sortedWith(compareBy<MediaPair> { it.title.lowercase(Locale.ROOT) }.thenBy { it.detail })
 }
@@ -903,13 +897,18 @@ private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> 
                                     fallbackTitle = videoDir.name.orEmpty(),
                                     quality = qualityDir.name.orEmpty(),
                                 )
+                                val sourceBytes = (video.length().coerceAtLeast(0L) +
+                                    audio.length().coerceAtLeast(0L))
                                 found += MediaPair(
                                     title = presentation.title,
-                                    detail = presentation.detail,
+                                    detail = appendFileSize(presentation.detail, sourceBytes),
                                     videoUri = video.uri,
                                     audioUri = audio.uri,
                                     coverUri = coverFile?.uri,
-                                    coverUrl = presentation.coverUrl
+                                    coverUrl = presentation.coverUrl,
+                                    sourceSizeBytes = sourceBytes,
+                                    videoSkipBytes = detectM4sPrefixSkip(context, video.uri),
+                                    audioSkipBytes = detectM4sPrefixSkip(context, audio.uri)
                                 )
                             }
                         }
@@ -1019,43 +1018,178 @@ private fun classifyIncomingUris(context: Context, intent: Intent?): Pair<Uri?, 
     return video to audio
 }
 
-private fun copyUriToFile(context: Context, uri: Uri, target: File) {
-    val input = context.contentResolver.openInputStream(uri) ?: error("無法開啟來源檔案")
-    input.use { source -> target.outputStream().use { source.copyTo(it) } }
+private fun queryUriSize(context: Context, uri: Uri): Long {
+    val size = runCatching {
+        context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.SIZE),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index >= 0 && !cursor.isNull(index)) cursor.getLong(index) else -1L
+            } else -1L
+        } ?: -1L
+    }.getOrDefault(-1L)
+    return size.takeIf { it >= 0L } ?: 0L
 }
 
-/*
- * Some Bilibili M4S cache variants prepend a 9-byte private header before
- * the first ISO-BMFF box. Only remove it when the box signature is detected
- * exactly at byte 13 and not at the normal byte-4 position.
- */
-private fun normalizeM4sIfNeeded(input: File): File {
-    val boxTypes = setOf("ftyp", "styp", "moof", "sidx", "free")
-    val skipPrefix = java.io.RandomAccessFile(input, "r").use { file ->
-        if (file.length() < 17L) return@use false
-        val normal = ByteArray(4)
-        val shifted = ByteArray(4)
-        file.seek(4L)
-        file.readFully(normal)
-        file.seek(13L)
-        file.readFully(shifted)
-        val normalType = normal.toString(Charsets.US_ASCII)
-        val shiftedType = shifted.toString(Charsets.US_ASCII)
-        normalType !in boxTypes && shiftedType in boxTypes
-    }
-    if (!skipPrefix) return input
+private fun appendFileSize(detail: String, bytes: Long): String =
+    if (bytes > 0L) "$detail · ${formatBytes(bytes)}" else detail
 
-    val normalized = File(input.parentFile, input.nameWithoutExtension + "_normalized.m4s")
-    java.io.FileInputStream(input).use { source ->
-        var remaining = 9L
-        while (remaining > 0L) {
-            val skipped = source.skip(remaining)
-            if (skipped <= 0L) error("無法略過 M4S 私有標頭")
-            remaining -= skipped
+private fun detectM4sPrefixSkip(context: Context, uri: Uri): Int {
+    val prefix = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val data = ByteArray(17)
+            var offset = 0
+            while (offset < data.size) {
+                val count = input.read(data, offset, data.size - offset)
+                if (count <= 0) break
+                offset += count
+            }
+            data.copyOf(offset)
         }
-        normalized.outputStream().use { destination -> source.copyTo(destination) }
+    }.getOrNull() ?: return 0
+    return detectM4sPrefixSkip(prefix)
+}
+
+private fun detectM4sPrefixSkip(bytes: ByteArray): Int {
+    if (bytes.size < 17) return 0
+    val boxTypes = setOf("ftyp", "styp", "moof", "sidx", "free")
+    val normalType = String(bytes, 4, 4, Charsets.US_ASCII)
+    val shiftedType = String(bytes, 13, 4, Charsets.US_ASCII)
+    return if (normalType !in boxTypes && shiftedType in boxTypes) 9 else 0
+}
+
+private data class RootMediaStats(
+    val totalBytes: Long,
+    val videoSkipBytes: Int,
+    val audioSkipBytes: Int
+)
+
+private fun readRootMediaStats(videoPath: String, audioPath: String): RootMediaStats {
+    val command = """
+        for f in ${shellQuote(videoPath)} ${shellQuote(audioPath)}; do
+            size=\$(stat -c %s -- "\$f" 2>/dev/null || echo 0)
+            prefix=\$(head -c 17 -- "\$f" 2>/dev/null | base64 | tr -d '\\n')
+            printf '%s|%s\\n' "\$size" "\$prefix"
+        done
+    """.trimIndent()
+    val lines = runRootCommand(command).output.lineSequence().map { it.trim() }.toList()
+    fun parse(index: Int): Pair<Long, Int> {
+        val fields = lines.getOrNull(index)?.split("|", limit = 2) ?: return 0L to 0
+        val size = fields.getOrNull(0)?.toLongOrNull() ?: 0L
+        val bytes = fields.getOrNull(1)?.let {
+            runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull()
+        } ?: byteArrayOf()
+        return size to detectM4sPrefixSkip(bytes)
     }
-    return normalized
+    val video = parse(0)
+    val audio = parse(1)
+    return RootMediaStats(video.first + audio.first, video.second, audio.second)
+}
+
+private fun readRootBinaryFileOrNull(path: String): ByteArray? {
+    val result = runRootCommand("base64 < ${shellQuote(path)} | tr -d '\\n'")
+    if (result.exitCode != 0 || result.output.isBlank()) return null
+    return runCatching { Base64.decode(result.output, Base64.DEFAULT) }.getOrNull()
+}
+
+/**
+ * SAF content:// inputs go straight to FFmpegKit's SAF protocol. Root-only files and
+ * sources needing the 9-byte M4S prefix removed are streamed through a named FIFO.
+ * The FIFO is only a kernel pipe: media bytes are never copied into a normal file.
+ */
+private fun prepareFfmpegInput(
+    context: Context,
+    sourcePath: String?,
+    sourceUri: Uri?,
+    skipBytes: Int,
+    label: String
+): PreparedInput {
+    if (sourcePath != null) {
+        val pipe = FFmpegKitConfig.registerNewFFmpegPipe(context)
+            ?: error("無法建立 $label 輸入管線")
+        val readerCommand = if (skipBytes > 0) {
+            "tail -c +${skipBytes + 1} -- ${shellQuote(sourcePath)}"
+        } else {
+            "cat -- ${shellQuote(sourcePath)}"
+        }
+        val process = try {
+            ProcessBuilder("su", "-c", "$readerCommand > ${shellQuote(pipe)} 2>/dev/null")
+                .redirectErrorStream(true)
+                .start()
+        } catch (error: Throwable) {
+            FFmpegKitConfig.closeFFmpegPipe(pipe)
+            throw error
+        }
+        val drainThread = Thread {
+            runCatching {
+                process.inputStream.use { input ->
+                    val buffer = ByteArray(4096)
+                    while (input.read(buffer) >= 0) Unit
+                }
+                process.waitFor()
+            }
+        }.apply {
+            name = "root-${label}-pipe"
+            isDaemon = true
+            start()
+        }
+        return PreparedInput(pipe, pipePath = pipe, rootProcess = process, writerThread = drainThread)
+    }
+
+    val uri = requireNotNull(sourceUri) { "缺少 $label 來源" }
+    if (skipBytes <= 0) {
+        val safUrl = FFmpegKitConfig.getSafParameterForRead(context, uri)
+        check(safUrl.isNotBlank()) { "無法開啟 $label SAF 來源" }
+        return PreparedInput(safUrl)
+    }
+
+    val pipe = FFmpegKitConfig.registerNewFFmpegPipe(context)
+        ?: error("無法建立 $label 輸入管線")
+    val writer = Thread {
+        runCatching {
+            val input = context.contentResolver.openInputStream(uri)
+                ?: error("無法開啟 $label 來源")
+            input.use { source ->
+                skipFully(source, skipBytes)
+                FileOutputStream(pipe).use { destination -> source.copyTo(destination) }
+            }
+        }
+    }.apply {
+        name = "saf-$label-pipe"
+        isDaemon = true
+        start()
+    }
+    return PreparedInput(pipe, pipePath = pipe, writerThread = writer)
+}
+
+private fun skipFully(input: InputStream, byteCount: Int) {
+    var remaining = byteCount.toLong()
+    while (remaining > 0L) {
+        val skipped = input.skip(remaining)
+        if (skipped > 0L) {
+            remaining -= skipped
+        } else {
+            if (input.read() < 0) error("來源檔案短於預期標頭")
+            remaining--
+        }
+    }
+}
+
+private fun cleanupPreparedInput(input: PreparedInput) {
+    input.rootProcess?.let { process ->
+        runCatching {
+            if (!process.waitFor(500, TimeUnit.MILLISECONDS)) process.destroyForcibly()
+        }
+    }
+    input.writerThread?.let { thread ->
+        if (thread.isAlive) thread.interrupt()
+    }
+    input.pipePath?.let { FFmpegKitConfig.closeFFmpegPipe(it) }
 }
 
 private fun safeFileName(value: String): String {
@@ -1063,17 +1197,6 @@ private fun safeFileName(value: String): String {
         .trim()
         .take(80)
     return cleaned.ifBlank { "converted_video" }
-}
-
-private fun copyRootFileToApp(sourcePath: String, target: File) {
-    val uid = Process.myUid()
-    val command = "cp -- ${shellQuote(sourcePath)} ${shellQuote(target.absolutePath)} && " +
-        "chown $uid:$uid ${shellQuote(target.absolutePath)} && " +
-        "chmod 600 ${shellQuote(target.absolutePath)}"
-    val result = runRootCommand(command)
-    check(result.exitCode == 0 && target.exists() && target.length() > 0L) {
-        "Root 無法讀取來源檔案：$sourcePath。 ${result.output.take(400)}"
-    }
 }
 
 private fun runRootCommand(command: String): RootCommandResult {
