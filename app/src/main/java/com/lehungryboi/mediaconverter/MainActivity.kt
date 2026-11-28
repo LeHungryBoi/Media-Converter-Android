@@ -325,10 +325,25 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text("Media Converter", fontWeight = FontWeight.Bold) },
+                    title = {
+                        Column {
+                            Text("Media Converter", fontWeight = FontWeight.Bold)
+                            Text(
+                                "v${BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    },
                     actions = {
-                        IconButton(onClick = { scanWithRoot() }, enabled = !scanning && !converting) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = "Root 掃描 PiliPlus")
+                        IconButton(
+                            onClick = { scanSavedSource() },
+                            enabled = !scanning && !converting
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = "重新整理影片")
+                        }
+                        IconButton(onClick = { settingsOpen = true }) {
+                            Icon(Icons.Default.Settings, contentDescription = "設定")
                         }
                     }
                 )
@@ -339,43 +354,50 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                 contentPadding = PaddingValues(18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant
-                        )
+                item(key = "feed-heading") {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(
-                            Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                "快速合併",
-                                style = MaterialTheme.typography.headlineSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text("直接讀取 PiliPlus 的分離式 DASH 音訊與影片，無損重新封裝成單一 MP4。")
-                            Button(
-                                onClick = { scanWithRoot() },
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = !scanning && !converting
+                        Text(
+                            "影片",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            if (scanning) "更新中…" else "${pairs.size} 部",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (scanning) {
+                    item(key = "scan-progress") {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                }
+
+                if (pairs.isEmpty() && !scanning) {
+                    item(key = "empty-feed") {
+                        OutlinedCard {
+                            Column(
+                                Modifier.fillMaxWidth().padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(Icons.Default.FolderOpen, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(if (scanning) "Root 掃描中…" else "Root 掃描 PiliPlus 下載")
+                                Text("目前沒有影片", fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    status,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedButton(onClick = { scanSavedSource() }) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("重新整理")
+                                }
                             }
-                            OutlinedButton(
-                                onClick = { folderPicker.launch(null) },
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = !scanning && !converting
-                            ) {
-                                Text("改用 Android 資料夾選擇器")
-                            }
-                            Text(
-                                "Root 路徑：$PILIPLUS_DOWNLOAD_DIR",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                         }
                     }
                 }
@@ -388,7 +410,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                    items(pairs) { pair ->
+                    items(pairs, key = { it.stableKey }, contentType = { "media" }) { pair ->
                         Card(
                             onClick = { selected = pair },
                             colors = CardDefaults.cardColors(
@@ -519,6 +541,101 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     }
                 }
             }
+        }
+
+        if (settingsOpen) {
+            AlertDialog(
+                onDismissRequest = { settingsOpen = false },
+                title = { Text("設定") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            "掃描方式",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = scanMode == SCAN_MODE_ROOT,
+                                onClick = {
+                                    scanMode = SCAN_MODE_ROOT
+                                    preferences.edit().putString(PREF_SCAN_MODE, SCAN_MODE_ROOT).apply()
+                                    settingsOpen = false
+                                    scanSavedSource()
+                                }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column {
+                                Text("Root 直接存取", fontWeight = FontWeight.Medium)
+                                Text(
+                                    "自動掃描 PiliPlus 預設下載路徑",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = scanMode == SCAN_MODE_FOLDER,
+                                onClick = {
+                                    scanMode = SCAN_MODE_FOLDER
+                                    preferences.edit().putString(PREF_SCAN_MODE, SCAN_MODE_FOLDER).apply()
+                                    if (scanFolderUri != null) {
+                                        settingsOpen = false
+                                        scanSavedSource()
+                                    }
+                                }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column {
+                                Text("Android 資料夾權限", fontWeight = FontWeight.Medium)
+                                Text(
+                                    "使用系統資料夾選擇器授權一次，之後自動沿用",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (scanMode == SCAN_MODE_FOLDER) {
+                            OutlinedButton(
+                                onClick = { folderPicker.launch(null) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (scanFolderUri == null) "選擇 PiliPlus 下載資料夾"
+                                    else "更換已授權的資料夾"
+                                )
+                            }
+                            if (scanFolderUri != null) {
+                                Text(
+                                    "資料夾權限已儲存。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Divider()
+                        Text(
+                            "版本 v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { settingsOpen = false }) {
+                        Text("完成")
+                    }
+                }
+            )
         }
     }
 }
