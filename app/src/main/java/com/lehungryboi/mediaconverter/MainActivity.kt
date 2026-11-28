@@ -187,6 +187,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         )
     }
     var outputReady by remember { mutableStateOf(false) }
+    var shareAfterConversion by remember { mutableStateOf(false) }
     var outputSizeBytes by remember { mutableStateOf(0L) }
     var outputName by remember { mutableStateOf("converted_video.mp4") }
     var outputSessionId by remember { mutableStateOf<String?>(null) }
@@ -300,6 +301,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
 
     fun startConversion(pair: MediaPair? = selected, allowLarge: Boolean = false) {
         if (converting) return
+        shareAfterConversion = true
         val sourcePair = pair
         val sourceVideoUri = sourcePair?.videoUri ?: if (sourcePair == null) videoUri else null
         val sourceAudioUri = sourcePair?.audioUri ?: if (sourcePair == null) audioUri else null
@@ -309,6 +311,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         if ((sourceVideoPath == null && sourceVideoUri == null) ||
             (sourceAudioPath == null && sourceAudioUri == null)
         ) {
+            shareAfterConversion = false
             status = "請先選擇一組影片與音訊。"
             return
         }
@@ -318,6 +321,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                 (sourceAudioUri?.let { queryUriSize(context, it) } ?: 0L)
         }
         if (sourceBytes > RamOutputStore.MAX_BYTES) {
+            shareAfterConversion = false
             status = "這組來源約 ${formatBytes(sourceBytes)}，超過純 RAM 模式的 ${formatBytes(RamOutputStore.MAX_BYTES)} 上限。為避免 App 被記憶體不足殺掉，這次不會啟動轉換。"
             return
         }
@@ -363,6 +367,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
 
             if (prepared.isFailure) {
                 converting = false
+                shareAfterConversion = false
                 RamOutputStore.requestReleaseAllForSession(sessionId)
                 outputSessionId = null
                 status = "準備串流失敗：${prepared.exceptionOrNull()?.message ?: "未知錯誤"}"
@@ -392,7 +397,12 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         outputName = "${sourcePair?.title?.let(::safeFileName) ?: "converted_video"}.mp4"
                         RamOutputStore.setDisplayName(sessionId, outputName)
                         status = "轉換完成：${formatBytes(resultSize)}。目前只存在 RAM，匯出或分享都不會先建立 App 內的影片副本。"
+                        if (shareAfterConversion) {
+                            shareAfterConversion = false
+                            shareOutput()
+                        }
                     } else {
+                        shareAfterConversion = false
                         RamOutputStore.requestReleaseAllForSession(sessionId)
                         if (outputSessionId == sessionId) outputSessionId = null
                         val log = session.allLogsAsString.orEmpty()
@@ -438,6 +448,17 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         }
                     },
                     actions = {
+                        TextButton(
+                            onClick = {
+                                outputSessionId?.let { sessionId ->
+                                    pendingSaveSessionId = sessionId
+                                    savePicker.launch(outputName)
+                                }
+                            },
+                            enabled = outputReady && !converting
+                        ) {
+                            Text("匯出")
+                        }
                         IconButton(
                             onClick = { scanSavedSource() },
                             enabled = !scanning && !converting
@@ -446,15 +467,21 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         }
                         Button(
                             onClick = {
-                                if (selected != null) startConversion(selected)
-                                else startConversion(null)
+                                if (outputReady) shareOutput()
+                                else startConversion(selected)
                             },
                             enabled = !scanning && !converting && (
-                                selected != null || (videoUri != null && audioUri != null)
+                                outputReady || selected != null || (videoUri != null && audioUri != null)
                             ),
                             modifier = Modifier.padding(end = 8.dp)
                         ) {
-                            Text(if (converting) "轉換中…" else "合併")
+                            Text(
+                                when {
+                                    converting -> "合併中…"
+                                    outputReady -> "分享"
+                                    else -> "合併分享"
+                                }
+                            )
                         }
                     }
                 )
@@ -585,25 +612,11 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                 if (status.startsWith("已匯出") || status.startsWith("匯出失敗")) {
                                     Text(status, style = MaterialTheme.typography.bodySmall)
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        onClick = { shareOutput() },
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Icon(Icons.Default.Share, contentDescription = null)
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("分享")
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            pendingSaveSessionId = outputSessionId
-                                            savePicker.launch(outputName)
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text("另存檔案")
-                                    }
-                                }
+                                Text(
+                                    "分享選單已在合併完成時自動開啟；也可以從右上角再次分享。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }
@@ -781,7 +794,10 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         if (pendingLargeConversion != null) {
             val pending = pendingLargeConversion
             AlertDialog(
-                onDismissRequest = { pendingLargeConversion = null },
+                onDismissRequest = {
+                    pendingLargeConversion = null
+                    shareAfterConversion = false
+                },
                 title = { Text("大型影片 RAM 警告") },
                 text = {
                     Text(
@@ -793,10 +809,14 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         val request = pendingLargeConversion
                         pendingLargeConversion = null
                         if (request != null) startConversion(request.pair, allowLarge = true)
+                        else shareAfterConversion = false
                     }) { Text("仍要轉換") }
                 },
                 dismissButton = {
-                    TextButton(onClick = { pendingLargeConversion = null }) { Text("取消") }
+                    TextButton(onClick = {
+                        pendingLargeConversion = null
+                        shareAfterConversion = false
+                    }) { Text("取消") }
                 }
             )
         }
