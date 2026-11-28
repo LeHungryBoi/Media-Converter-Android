@@ -17,6 +17,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -30,7 +32,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.clickable
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -409,7 +410,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         status = if (log.contains("No space left", ignoreCase = true) ||
                             log.contains("ENOSPC", ignoreCase = true)
                         ) {
-                            "輸出超過 RAM 上限（${formatBytes(RamOutputStore.MAX_BYTES)}），已中止並清除記憶體資料。較大的影片請改用其他方式處理。"
+                            "RAM 輸出容量不足（單一影片上限 ${formatBytes(RamOutputStore.MAX_BYTES)}，所有保留輸出合計上限 ${formatBytes(RamOutputStore.MAX_TOTAL_BYTES)}）。已中止這次轉換。"
                         } else {
                             "FFmpeg 合併失敗。請檢查來源檔案及容器格式。\n${log.takeLast(1400)}"
                         }
@@ -830,7 +831,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                 title = { Text("大型影片 RAM 警告") },
                 text = {
                     Text(
-                        "來源檔案合計約 ${formatBytes(pending?.sourceBytes ?: 0L)}。轉換輸出會完整保留在 RAM，硬上限為 ${formatBytes(RamOutputStore.MAX_BYTES)}；如果轉換結果超過上限，會中止，不會偷偷改寫到磁碟。"
+                        "來源檔案合計約 ${formatBytes(pending?.sourceBytes ?: 0L)}。單一輸出上限為 ${formatBytes(RamOutputStore.MAX_BYTES)}，所有保留中的 RAM 輸出合計上限為 ${formatBytes(RamOutputStore.MAX_TOTAL_BYTES)}；超過就會中止，不會偷偷改寫到磁碟。"
                     )
                 },
                 confirmButton = {
