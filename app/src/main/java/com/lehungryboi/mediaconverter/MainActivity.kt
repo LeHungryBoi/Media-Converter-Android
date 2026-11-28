@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.os.Debug
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.LruCache
@@ -29,6 +30,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.clickable
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -42,6 +44,7 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -89,6 +92,7 @@ private object ThumbnailMemoryCache {
 
     fun get(key: String): Bitmap? = cache.get(key)
     fun put(key: String, bitmap: Bitmap) { cache.put(key, bitmap) }
+    fun cacheBytes(): Long = cache.size().toLong() * 1024L
 }
 
 private data class MediaPresentation(
@@ -106,6 +110,39 @@ private data class PreparedInput(
     val writerThread: Thread? = null
 )
 private data class PreparedConversion(val video: PreparedInput, val audio: PreparedInput, val outputUrl: String)
+
+private data class MemorySnapshot(
+    val processPssBytes: Long,
+    val javaHeapUsedBytes: Long,
+    val javaHeapMaxBytes: Long,
+    val outputAllocatedBytes: Long,
+    val outputLogicalBytes: Long,
+    val outputSessions: Int,
+    val activeReaders: Int,
+    val openDescriptors: Int,
+    val deferredReleaseBytes: Long,
+    val deferredReleaseSessions: Int,
+    val thumbnailCacheBytes: Long
+)
+
+private fun sampleMemorySnapshot(): MemorySnapshot {
+    val runtime = Runtime.getRuntime()
+    val heapUsed = runtime.totalMemory() - runtime.freeMemory()
+    val output = RamOutputStore.memoryStats()
+    return MemorySnapshot(
+        processPssBytes = Debug.getPss().toLong() * 1024L,
+        javaHeapUsedBytes = heapUsed,
+        javaHeapMaxBytes = runtime.maxMemory(),
+        outputAllocatedBytes = output.allocatedBytes,
+        outputLogicalBytes = output.logicalBytes,
+        outputSessions = output.sessionCount,
+        activeReaders = output.activeReaders,
+        openDescriptors = output.openDescriptors,
+        deferredReleaseBytes = output.deferredReleaseBytes,
+        deferredReleaseSessions = output.deferredReleaseSessions,
+        thumbnailCacheBytes = ThumbnailMemoryCache.cacheBytes()
+    )
+}
 
 private const val RAM_WARNING_BYTES = 64L * 1024L * 1024L
 
@@ -150,7 +187,18 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     var outputReady by remember { mutableStateOf(false) }
     var outputSizeBytes by remember { mutableStateOf(0L) }
     var outputName by remember { mutableStateOf("converted_video.mp4") }
+    var outputSessionId by remember { mutableStateOf<String?>(null) }
+    var pendingSaveSessionId by remember { mutableStateOf<String?>(null) }
+    var memoryDialogOpen by remember { mutableStateOf(false) }
+    var memorySnapshot by remember { mutableStateOf(sampleMemorySnapshot()) }
     var pendingLargeConversion by remember { mutableStateOf<PendingConversion?>(null) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            memorySnapshot = sampleMemorySnapshot()
+            delay(1000)
+        }
+    }
 
     fun scanSavedSource() {
         if (scanning || converting) return
@@ -197,7 +245,8 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
 
     fun shareOutput() {
         if (!outputReady) return
-        val uri = RamMediaProvider.contentUri(context)
+        val sessionId = outputSessionId ?: return
+        val uri = RamMediaProvider.contentUri(context, sessionId)
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "video/mp4"
             putExtra(Intent.EXTRA_STREAM, uri)
@@ -245,7 +294,9 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     runCatching {
                         val output = context.contentResolver.openOutputStream(uri)
                             ?: error("無法建立輸出檔案")
-                        output.use { stream -> RamOutputStore.copyTo(stream) }
+                        val sessionId = pendingSaveSessionId
+                            ?: error("找不到目前的 RAM 輸出 session")
+                        output.use { stream -> RamOutputStore.copyTo(sessionId, stream) }
                     }
                 }
                 status = if (result.isSuccess) {
@@ -288,7 +339,9 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         converting = true
         outputReady = false
         outputSizeBytes = 0L
-        RamOutputStore.reset()
+        val sessionId = RamOutputStore.createSession()
+        outputSessionId = sessionId
+        pendingSaveSessionId = null
         status = "正在建立來源串流…"
         scope.launch {
             val prepared = withContext(Dispatchers.IO) {
@@ -306,7 +359,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         )
                         val outputUrl = FFmpegKitConfig.getSafParameter(
                             context,
-                            RamMediaProvider.contentUri(context),
+                            RamMediaProvider.contentUri(context, sessionId),
                             "rw"
                         )
                         check(outputUrl.isNotBlank()) { "無法建立 RAM 輸出串流。" }
@@ -320,6 +373,8 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
 
             if (prepared.isFailure) {
                 converting = false
+                RamOutputStore.requestReleaseAllForSession(sessionId)
+                outputSessionId = null
                 status = "準備串流失敗：${prepared.exceptionOrNull()?.message ?: "未知錯誤"}"
                 return@launch
             }
@@ -340,15 +395,16 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                 cleanupPreparedInput(streams.audio)
                 scope.launch {
                     converting = false
-                    val resultSize = RamOutputStore.size()
+                    val resultSize = runCatching { RamOutputStore.size(sessionId) }.getOrDefault(0L)
                     if (success && resultSize > 0L) {
                         outputReady = true
                         outputSizeBytes = resultSize
                         outputName = "${sourcePair?.title?.let(::safeFileName) ?: "converted_video"}.mp4"
-                        RamOutputStore.setDisplayName(outputName)
+                        RamOutputStore.setDisplayName(sessionId, outputName)
                         status = "轉換完成：${formatBytes(resultSize)}。目前只存在 RAM，匯出或分享都不會先建立 App 內的影片副本。"
                     } else {
-                        RamOutputStore.reset()
+                        RamOutputStore.requestReleaseAllForSession(sessionId)
+                        if (outputSessionId == sessionId) outputSessionId = null
                         val log = session.allLogsAsString.orEmpty()
                         status = if (log.contains("No space left", ignoreCase = true) ||
                             log.contains("ENOSPC", ignoreCase = true)
@@ -377,6 +433,24 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         }
                     },
                     actions = {
+                        TextButton(
+                            onClick = { memoryDialogOpen = true },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    "RAM ${formatBytes(memorySnapshot.processPssBytes)}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    "影片 ${formatBytes(memorySnapshot.outputAllocatedBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = { scanSavedSource() },
                             enabled = !scanning && !converting
@@ -576,7 +650,10 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                         Text("分享")
                                     }
                                     OutlinedButton(
-                                        onClick = { savePicker.launch(outputName) },
+                                        onClick = {
+                                            pendingSaveSessionId = outputSessionId
+                                            savePicker.launch(outputName)
+                                        },
                                         modifier = Modifier.weight(1f)
                                     ) {
                                         Text("另存檔案")
@@ -587,6 +664,68 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     }
                 }
             }
+        }
+
+        if (memoryDialogOpen) {
+            AlertDialog(
+                onDismissRequest = { memoryDialogOpen = false },
+                title = { Text("RAM / 記憶體監控") },
+                text = {
+                    Column(
+                        modifier = Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        MemoryMetric("App 實際佔用（PSS）", formatBytes(memorySnapshot.processPssBytes))
+                        MemoryMetric(
+                            "Java Heap",
+                            "${formatBytes(memorySnapshot.javaHeapUsedBytes)} / ${formatBytes(memorySnapshot.javaHeapMaxBytes)}"
+                        )
+                        Divider()
+                        MemoryMetric("影片 RAM（實際配置）", formatBytes(memorySnapshot.outputAllocatedBytes))
+                        MemoryMetric("影片資料邏輯大小", formatBytes(memorySnapshot.outputLogicalBytes))
+                        MemoryMetric("保留中的輸出 Session", "${memorySnapshot.outputSessions} 個")
+                        MemoryMetric("目前開啟的讀取連線", "${memorySnapshot.activeReaders} 個")
+                        MemoryMetric("所有開啟中的檔案描述子", "${memorySnapshot.openDescriptors} 個")
+                        MemoryMetric("等待連線關閉後釋放", formatBytes(memorySnapshot.deferredReleaseBytes))
+                        MemoryMetric("縮圖 Bitmap 快取", formatBytes(memorySnapshot.thumbnailCacheBytes))
+                        Divider()
+                        Text(
+                            "「釋放影片 RAM」會封鎖這些輸出 URI 的新讀取。已經開啟的分享／上傳連線仍可讀到結束，最後一個連線關閉後才會清掉對應 buffer。若接收 App 還沒開啟檔案就先手動釋放，它之後便無法再讀取。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (memorySnapshot.deferredReleaseSessions > 0) {
+                            Text(
+                                "目前有 ${memorySnapshot.deferredReleaseSessions} 個 Session 正等待讀取連線結束，約 ${formatBytes(memorySnapshot.deferredReleaseBytes)} 尚未回收。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { memoryDialogOpen = false }) { Text("關閉") }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !converting && memorySnapshot.outputSessions > 0,
+                        onClick = {
+                            val released = RamOutputStore.requestReleaseAll()
+                            outputSessionId = null
+                            outputReady = false
+                            outputSizeBytes = 0L
+                            status = if (released.openDescriptors > 0) {
+                                "已要求釋放影片 RAM；仍有 ${released.activeReaders} 個讀取連線，會在它們關閉後自動回收。"
+                            } else {
+                                "影片 RAM 已釋放。"
+                            }
+                            memorySnapshot = sampleMemorySnapshot()
+                        }
+                    ) {
+                        Text("釋放影片 RAM")
+                    }
+                }
+            )
         }
 
         if (settingsOpen) {
@@ -706,6 +845,19 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                 }
             )
         }
+    }
+}
+
+@Composable
+private fun MemoryMetric(label: String, value: String) {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.width(12.dp))
+        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
     }
 }
 
