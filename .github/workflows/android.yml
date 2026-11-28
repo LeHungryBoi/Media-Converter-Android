@@ -1,10 +1,10 @@
 name: Android CI
 
 on:
+  # Every pushed commit updates the rolling release for its branch.
   push:
-    branches: [ main ]
+  # Pull requests still get test/build validation, but do not publish a release.
   pull_request:
-    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -40,53 +40,67 @@ jobs:
       - name: Build debug APK
         run: gradle assembleDebug -PappVersionCode=${{ github.run_number }} -PappVersionName=1.0.${{ github.run_number }}
 
-      - name: Upload APK artifact
-        id: apk
-        uses: actions/upload-artifact@v4
-        with:
-          name: media-converter-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 90
-
-      - name: Add APK artifact link to build summary
-        if: success()
-        run: echo "[Download APK artifact](${{ steps.apk.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Publish versioned and latest GitHub Releases
+      - name: Publish branch rolling release
+        id: publish
         if: success() && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          BRANCH_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+
           APK="app/build/outputs/apk/debug/app-debug.apk"
-          VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
-          VERSION_TAG="v${VERSION_NAME}"
-          NOTES="Media Converter ${VERSION_TAG}.
+          if [[ ! -f "$APK" ]]; then
+            echo "::error::Expected APK was not produced: $APK"
+            exit 1
+          fi
+
+          if [[ "$BRANCH_NAME" == "main" ]]; then
+            TAG="latest"
+            RELEASE_TITLE="Media Converter - Latest Main Build"
+            RELEASE_CHANNEL="Main / rolling"
+            PRERELEASE=false
+          else
+            BRANCH_SLUG="$(printf '%s' "$BRANCH_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-40)"
+            BRANCH_SLUG="${BRANCH_SLUG:-branch}"
+            BRANCH_HASH="$(printf '%s' "$BRANCH_NAME" | sha256sum | cut -c1-8)"
+            TAG="rolling-${BRANCH_SLUG}-${BRANCH_HASH}"
+            RELEASE_TITLE="Media Converter - ${BRANCH_NAME} (Rolling Preview)"
+            RELEASE_CHANNEL="Branch preview / ${BRANCH_NAME}"
+            PRERELEASE=true
+          fi
+
+          NOTES="Channel: ${RELEASE_CHANNEL}
 
           Built from commit ${GITHUB_SHA}.
+          Branch: ${BRANCH_NAME}.
           GitHub Actions build #${GITHUB_RUN_NUMBER}.
 
-          This is an automatically versioned debug build."
+          This release is a rolling download slot. Each new push to this branch replaces the APK asset in this same release."
 
-          if gh release view "$VERSION_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$VERSION_TAG" "$APK#Media-Converter-${VERSION_TAG}.apk" --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$VERSION_TAG" --repo "$GITHUB_REPOSITORY" --title "Media Converter ${VERSION_TAG}" --notes "$NOTES"
-          else
-            gh release create "$VERSION_TAG" "$APK#Media-Converter-${VERSION_TAG}.apk" --repo "$GITHUB_REPOSITORY" --title "Media Converter ${VERSION_TAG}" --notes "$NOTES" --target "$GITHUB_SHA"
-          fi
-
-          TAG="latest"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK#app-debug.apk" --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "Media Converter - Latest Debug Build" --notes "$NOTES" --latest
+            if [[ "$PRERELEASE" == "true" ]]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES" --prerelease
+            else
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES" --latest
+            fi
           else
-            gh release create "$TAG" "$APK#app-debug.apk" --repo "$GITHUB_REPOSITORY" --title "Media Converter - Latest Debug Build" --notes "$NOTES" --target "$GITHUB_SHA" --latest
+            if [[ "$PRERELEASE" == "true" ]]; then
+              gh release create "$TAG" "$APK#app-debug.apk" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES" --target "$GITHUB_SHA" --prerelease
+            else
+              gh release create "$TAG" "$APK#app-debug.apk" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES" --target "$GITHUB_SHA" --latest
+            fi
           fi
 
-      - name: Add Release download link to build summary
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_url=https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Add rolling release download link to build summary
         if: success() && github.event_name != 'pull_request'
-        run: echo "[Download APK from GitHub Releases](https://github.com/${{ github.repository }}/releases/tag/latest)" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          RELEASE_URL: ${{ steps.publish.outputs.release_url }}
+        run: echo "[Download this branch's rolling APK]($RELEASE_URL)" >> "$GITHUB_STEP_SUMMARY"
