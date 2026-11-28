@@ -45,9 +45,12 @@ The feed parses `entry.json` and `index.json` in memory. Thumbnails are decoded 
 - Android Storage Access Framework folder picker.
 - Manual video/audio file pickers.
 - Source `.m4s` files are streamed to FFmpeg; the app does not stage duplicate input files.
-- The converted MP4 is kept in a seekable RAM-backed virtual file and shared through a temporary `content://` URI.
+- Each conversion gets its own seekable RAM-backed output session and unique `content://` URI. A later conversion never overwrites a previous session that another app may still be reading.
 - **Share** streams the RAM-backed result to the receiving app. **Save As** is the only path that writes the converted MP4 to persistent storage.
-- The RAM output is capped at 128 MiB. Sources above 64 MiB trigger a warning; sources above the hard cap are rejected. The in-memory result is lost when the app process is killed or the conversion is replaced.
+- Each output is capped at 128 MiB, with a 256 MiB combined cap across retained output sessions. Sources above 64 MiB trigger a warning; sources above the per-output hard cap are rejected.
+- The top-bar RAM dashboard refreshes every second. Tap it to inspect app PSS, Java heap, allocated output pages, logical output size, thumbnail bitmap cache, open readers, and sessions awaiting release.
+- **Release video RAM** invalidates retained output sessions for new opens. A file descriptor already opened by a receiving app can finish reading; its buffer is actually reclaimed after the last open descriptor closes. A receiver that has not opened the URI yet will no longer be able to read it after manual release.
+- All RAM sessions disappear if Android kills the app process. The dashboard is diagnostic, not a way to pin the app in memory.
 
 ## Build
 
