@@ -55,7 +55,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     var audioUri by remember { mutableStateOf(incoming.second) }
     var scanning by remember { mutableStateOf(false) }
     var converting by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf(if (incoming.first != null || incoming.second != null) "已接收分享檔案。確認音訊與影片來源後即可合併。" else "選擇 PiliPlus 下載資料夾，或手動指定影音檔案。") }
+    var status by remember { mutableStateOf(if (incoming.first != null || incoming.second != null) "已接收分享檔案。確認音訊與影片來源後即可合併。" else "選擇可存取的下載資料夾，或從檔案管理器分享音訊與影片。") }
     var outputFile by remember { mutableStateOf<File?>(null) }
     var outputName by remember { mutableStateOf("converted_video.mp4") }
 
@@ -184,7 +184,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             Button(onClick = { folderPicker.launch(null) }, modifier = Modifier.fillMaxWidth(), enabled = !scanning && !converting) {
                                 Icon(Icons.Default.FolderOpen, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
-                                Text(if (scanning) "掃描中…" else "選擇 PiliPlus 下載資料夾")
+                                Text(if (scanning) "掃描中…" else "掃描可存取的下載資料夾")
                             }
                         }
                     }
@@ -254,7 +254,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                 }
                 item {
                     Text(
-                        "提示：第一次使用請選取 PiliPlus 的 download 資料夾。Android 會要求你授權存取該資料夾。",
+                        "提示：Android 11 以上通常會封鎖一般 App 直接瀏覽 Android/data。若 PiliPlus 無法直接分享，請用有權限的檔案管理器同時分享 audio.m4s 與 video.m4s。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
