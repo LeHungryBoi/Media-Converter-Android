@@ -609,7 +609,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     }
                 }
 
-                if (!scanning && !converting && !outputReady && status.isNotBlank()) {
+                if (pairs.isNotEmpty() && !scanning && !converting && !outputReady && status.isNotBlank()) {
                     item(key = "scan-or-error-status") {
                         Text(
                             status,
