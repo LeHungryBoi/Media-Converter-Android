@@ -1,23 +1,55 @@
 # Media Converter for Android
 
-An Android utility for combining separate DASH audio/video files into a shareable MP4.
+A small Android app for combining separate DASH audio/video files into a shareable MP4.
 
-## First version
-- Scan a user-selected PiliPlus download folder using Android Storage Access Framework.
-- Detect video_id/c_cid/quality_id/video.m4s and audio.m4s pairs.
-- Remux with FFmpeg stream copy (no re-encoding).
-- Share output or save it to a user-selected destination.
-- Manually select video and audio sources.
+## Main workflow
+
+1. Tap **Root 掃描 PiliPlus 下載**.
+2. Grant Media Converter superuser access in Magisk / KernelSU.
+3. Select a detected video and quality level.
+4. Tap **合併選取的影片**.
+5. Share the MP4 immediately or use **另存檔案** to export it.
+
+The default root scanner targets:
+
+`/storage/emulated/0/Android/data/com.example.piliplus/files/download/`
+
+Expected layout:
+
+```text
+<download>/<video_id>/c_<cid>/<quality_id>/
+    video.m4s
+    audio.m4s
+```
+
+The scanner pairs files within each quality directory. It uses root only to list and copy the selected M4S files into the app's private files directory. FFmpeg then remuxes them with stream copy; it does not re-encode audio or video.
+
+## Other import options
+
+- Android Storage Access Framework folder picker (only for folders Android allows the app to access).
+- Manual video/audio file pickers.
+- Android Sharesheet for shared media files.
+
+## Output
+
+Converted MP4 files are kept in the app's private `files/converted/` directory so they survive normal app restarts. Use Share for one-time sharing or Save As to export a copy to a public folder.
 
 ## Build
-Requires JDK 17 and Android SDK 36. Run `gradle assembleDebug`.
+
+Requires JDK 17 and Android SDK 36.
+
+```bash
+gradle assembleDebug
+```
 
 The debug APK is produced at `app/build/outputs/apk/debug/app-debug.apk`.
 
-## Notes
-The app does not request broad storage permissions. The user grants access through Android's folder picker. Remuxing assumes the M4S files contain required fragmented MP4 initialization metadata. If a source is incomplete or has a different layout, FFmpeg reports the failure.
-FFmpegKit dependency: dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.9 (LGPL).
+## FFmpeg
 
-## Android protected folders
+Uses `dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.9`, a community-maintained FFmpegKit-compatible Android package. The conversion command uses `-c copy` to remux without re-encoding.
 
-Android 11 and newer normally prevent the system document picker from granting ordinary apps access to Android/data. The folder scanner therefore works only for folders the user can actually grant. For PiliPlus private downloads, use PiliPlus's share action if it can share both streams, or use a file manager with the required access to share audio.m4s and video.m4s into this app. Root/Shizuku-assisted browsing is not implemented in this first version.
+## Current limitations
+
+- The root scanner currently uses the fixed PiliPlus package path above.
+- Metadata parsing, cover thumbnails, batch conversion, conversion cancellation, and a conversion history UI are not implemented yet.
+- Some M4S variants may need container-specific preprocessing. The app currently passes the source streams directly to FFmpeg and reports its diagnostic log if remuxing fails.
