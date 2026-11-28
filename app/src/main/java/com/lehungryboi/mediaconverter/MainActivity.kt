@@ -39,22 +39,23 @@ private data class MediaPair(val title: String, val video: Uri, val audio: Uri, 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MediaConverterScreen() }
+        setContent { MediaConverterScreen(intent) }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MediaConverterScreen() {
+private fun MediaConverterScreen(initialIntent: Intent?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var pairs by remember { mutableStateOf(emptyList<MediaPair>()) }
     var selected by remember { mutableStateOf<MediaPair?>(null) }
-    var videoUri by remember { mutableStateOf<Uri?>(null) }
-    var audioUri by remember { mutableStateOf<Uri?>(null) }
+    val incoming = remember(initialIntent) { classifyIncomingUris(context, initialIntent) }
+    var videoUri by remember { mutableStateOf(incoming.first) }
+    var audioUri by remember { mutableStateOf(incoming.second) }
     var scanning by remember { mutableStateOf(false) }
     var converting by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("選擇 PiliPlus 下載資料夾，或手動指定影音檔案。") }
+    var status by remember { mutableStateOf(if (incoming.first != null || incoming.second != null) "已接收分享檔案。確認音訊與影片來源後即可合併。" else "選擇 PiliPlus 下載資料夾，或手動指定影音檔案。") }
     var outputFile by remember { mutableStateOf<File?>(null) }
     var outputName by remember { mutableStateOf("converted_video.mp4") }
 
@@ -261,6 +262,40 @@ private fun MediaConverterScreen() {
             }
         }
     }
+}
+
+private fun classifyIncomingUris(context: Context, intent: Intent?): Pair<Uri?, Uri?> {
+    if (intent == null) return null to null
+    val uris = mutableListOf<Uri>()
+    when (intent.action) {
+        Intent.ACTION_SEND -> {
+            @Suppress("DEPRECATION")
+            (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))?.let(uris::add)
+            intent.clipData?.let { clip -> for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add) }
+        }
+        Intent.ACTION_SEND_MULTIPLE -> {
+            @Suppress("DEPRECATION")
+            (intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM))?.let(uris::addAll)
+            intent.clipData?.let { clip -> for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add) }
+        }
+    }
+    val unique = uris.distinct()
+    var video: Uri? = null
+    var audio: Uri? = null
+    unique.forEach { uri ->
+        val name = runCatching {
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0).orEmpty() else ""
+            }.orEmpty()
+        }.getOrDefault("").lowercase(Locale.ROOT)
+        when {
+            name.contains("video") || name.endsWith(".mp4") || name.endsWith(".mkv") || name.endsWith(".mov") -> video = uri
+            name.contains("audio") || name.endsWith(".m4a") || name.endsWith(".aac") || name.endsWith(".mp3") -> audio = uri
+            name.endsWith(".m4s") && video == null -> video = uri
+            name.endsWith(".m4s") && audio == null -> audio = uri
+        }
+    }
+    return video to audio
 }
 
 private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> {
