@@ -43,7 +43,7 @@ The feed parses `entry.json` and `index.json` in memory. Thumbnails are decoded 
 ## Import and output
 
 - Android Storage Access Framework folder picker.
-- Manual video/audio file pickers.
+- Video and audio are always taken together from each parsed PiliPlus quality folder; there are no separate video/audio file pickers. The app can still accept an externally shared matched pair.
 - Source `.m4s` files are streamed to FFmpeg; the app does not stage duplicate input files.
 - Each conversion gets its own seekable RAM-backed output session and unique `content://` URI. A later conversion never overwrites a previous session that another app may still be reading.
 - **Share** streams the RAM-backed result to the receiving app. **Save As** is the only path that writes the converted MP4 to persistent storage.
