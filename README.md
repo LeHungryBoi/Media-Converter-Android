@@ -6,16 +6,16 @@ A small Android app for combining PiliPlus DASH audio/video streams into a share
 
 - CI-generated app version: **`1.0.<GitHub Actions run number>`**
 - Android `versionCode` equals the GitHub Actions run number.
-- Each successful main-branch build is published as a versioned release (`v1.0.N`) and updates the floating `latest` release.
+- Main and feature builds use rolling GitHub Release slots; new commits do not create permanent versioned Releases.
 
 ## CI and rolling downloads
 
 - Every pushed commit runs the build and updates one rolling GitHub Release for its branch. APKs are distributed from **Releases**, not Actions Artifacts.
-- Pushes to `main` replace the APK in the stable **latest** Release: [Download latest APK](https://github.com/LeHungryBoi/Media-Converter-Android/releases/download/latest/app-debug.apk).
-- Pushes to any other branch replace that branch's own GitHub Release, marked **Pre-release**. The release tag is stable for that branch, so its download URL does not change on each commit.
+- Pushes to `main` update the stable **latest** Release: [Download latest APK](https://github.com/LeHungryBoi/Media-Converter-Android/releases/download/latest/app-debug.apk).
+- Pushes to any other branch update that branch's own GitHub Release, marked **Pre-release**. Each successful publish moves the branch tag to the current commit, deletes and recreates the Release, then uploads the new APK. The tag-based download URL stays the same, while the source-code archives and published date refresh to match the new commit.
 - Pull requests run validation but do not publish a Release.
 - The APK still carries a build version derived from the Actions run number; only the Release slot and download URL stay rolling.
-- Previously published `v1.0.N` releases remain as historical builds; new commits no longer create a separate permanent versioned Release.
+- Previously published `v1.0.N` releases remain as historical builds. They are not changed by the rolling workflow.
 
 ## Main workflow
 
