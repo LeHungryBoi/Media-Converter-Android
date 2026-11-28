@@ -1,14 +1,16 @@
 package com.lehungryboi.mediaconverter
 
+import android.content.ClipData
 import android.content.Context
+import android.content.Intent
+import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.util.LruCache
-import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.os.Process
 import android.provider.OpenableColumns
+import android.util.Base64
+import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -36,21 +38,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 
 private const val PILIPLUS_DOWNLOAD_DIR =
@@ -64,8 +66,11 @@ private data class MediaPair(
     val videoPath: String? = null,
     val audioPath: String? = null,
     val coverUri: Uri? = null,
-    val coverFile: File? = null,
-    val coverUrl: String? = null
+    val coverBytes: ByteArray? = null,
+    val coverUrl: String? = null,
+    val sourceSizeBytes: Long = 0L,
+    val videoSkipBytes: Int = 0,
+    val audioSkipBytes: Int = 0
 ) {
     val stableKey: String
         get() = videoPath ?: videoUri?.toString() ?: "$title|$detail"
@@ -94,6 +99,16 @@ private data class MediaPresentation(
 )
 
 private data class RootCommandResult(val exitCode: Int, val output: String)
+private data class PendingConversion(val pair: MediaPair?, val sourceBytes: Long)
+private data class PreparedInput(
+    val url: String,
+    val pipePath: String? = null,
+    val rootProcess: Process? = null,
+    val writerThread: Thread? = null
+)
+private data class PreparedConversion(val video: PreparedInput, val audio: PreparedInput, val outputUrl: String)
+
+private const val RAM_WARNING_BYTES = 64L * 1024L * 1024L
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -133,8 +148,10 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
             }
         )
     }
-    var outputFile by remember { mutableStateOf<File?>(null) }
+    var outputReady by remember { mutableStateOf(false) }
+    var outputSizeBytes by remember { mutableStateOf(0L) }
     var outputName by remember { mutableStateOf("converted_video.mp4") }
+    var pendingLargeConversion by remember { mutableStateOf<PendingConversion?>(null) }
 
     fun scanSavedSource() {
         if (scanning || converting) return
@@ -180,11 +197,12 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     }
 
     fun shareOutput() {
-        val file = outputFile ?: return
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        if (!outputReady) return
+        val uri = RamMediaProvider.contentUri(context)
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "video/mp4"
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(context.contentResolver, outputName, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(send, "分享影片"))
@@ -222,28 +240,25 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         }
     }
     val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")) { uri ->
-        val source = outputFile
-        if (uri != null && source != null) {
+        if (uri != null && outputReady) {
             scope.launch {
                 val result = withContext(Dispatchers.IO) {
                     runCatching {
                         val output = context.contentResolver.openOutputStream(uri)
                             ?: error("無法建立輸出檔案")
-                        output.use { stream ->
-                            source.inputStream().use { input -> input.copyTo(stream) }
-                        }
+                        output.use { stream -> RamOutputStore.copyTo(stream) }
                     }
                 }
                 status = if (result.isSuccess) {
-                    "已儲存到選擇的位置。"
+                    "已匯出到選擇的位置。"
                 } else {
-                    "儲存失敗：${result.exceptionOrNull()?.message ?: "未知錯誤"}"
+                    "匯出失敗：${result.exceptionOrNull()?.message ?: "未知錯誤"}"
                 }
             }
         }
     }
 
-    fun startConversion(pair: MediaPair? = selected) {
+    fun startConversion(pair: MediaPair? = selected, allowLarge: Boolean = false) {
         if (converting) return
         val sourcePair = pair
         val sourceVideoUri = sourcePair?.videoUri ?: if (sourcePair == null) videoUri else null
@@ -251,76 +266,102 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         val sourceVideoPath = sourcePair?.videoPath
         val sourceAudioPath = sourcePair?.audioPath
 
-        val hasVideo = sourceVideoPath != null || sourceVideoUri != null
-        val hasAudio = sourceAudioPath != null || sourceAudioUri != null
-        if (!hasVideo || !hasAudio) {
+        if ((sourceVideoPath == null && sourceVideoUri == null) ||
+            (sourceAudioPath == null && sourceAudioUri == null)
+        ) {
             status = "請先選擇一組影片與音訊。"
             return
         }
 
+        val sourceBytes = sourcePair?.sourceSizeBytes ?: run {
+            (sourceVideoUri?.let { queryUriSize(context, it) } ?: 0L) +
+                (sourceAudioUri?.let { queryUriSize(context, it) } ?: 0L)
+        }
+        if (sourceBytes > RamOutputStore.MAX_BYTES) {
+            status = "這組來源約 ${formatBytes(sourceBytes)}，超過純 RAM 模式的 ${formatBytes(RamOutputStore.MAX_BYTES)} 上限。為避免 App 被記憶體不足殺掉，這次不會啟動轉換。"
+            return
+        }
+        if (sourceBytes > RAM_WARNING_BYTES && !allowLarge) {
+            pendingLargeConversion = PendingConversion(sourcePair, sourceBytes)
+            return
+        }
+
         converting = true
-        outputFile = null
-        status = "正在準備來源檔案…"
+        outputReady = false
+        outputSizeBytes = 0L
+        RamOutputStore.reset()
+        status = "正在建立來源串流…"
         scope.launch {
             val prepared = withContext(Dispatchers.IO) {
                 runCatching {
-                    val dir = File(context.filesDir, "converted").apply { mkdirs() }
-                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                    val videoInput = File(dir, "video_input.m4s")
-                    val audioInput = File(dir, "audio_input.m4s")
-
-                    if (sourceVideoPath != null) {
-                        copyRootFileToApp(sourceVideoPath, videoInput)
-                    } else {
-                        copyUriToFile(context, requireNotNull(sourceVideoUri), videoInput)
+                    val videoSkip = sourcePair?.videoSkipBytes
+                        ?: sourceVideoUri?.let { detectM4sPrefixSkip(context, it) } ?: 0
+                    val audioSkip = sourcePair?.audioSkipBytes
+                        ?: sourceAudioUri?.let { detectM4sPrefixSkip(context, it) } ?: 0
+                    val preparedVideo = prepareFfmpegInput(
+                        context, sourceVideoPath, sourceVideoUri, videoSkip, "video"
+                    )
+                    try {
+                        val preparedAudio = prepareFfmpegInput(
+                            context, sourceAudioPath, sourceAudioUri, audioSkip, "audio"
+                        )
+                        val outputUrl = FFmpegKitConfig.getSafParameter(
+                            context,
+                            RamMediaProvider.contentUri(context),
+                            "rw"
+                        )
+                        check(outputUrl.isNotBlank()) { "無法建立 RAM 輸出串流。" }
+                        PreparedConversion(preparedVideo, preparedAudio, outputUrl)
+                    } catch (error: Throwable) {
+                        cleanupPreparedInput(preparedVideo)
+                        throw error
                     }
-                    if (sourceAudioPath != null) {
-                        copyRootFileToApp(sourceAudioPath, audioInput)
-                    } else {
-                        copyUriToFile(context, requireNotNull(sourceAudioUri), audioInput)
-                    }
-
-                    val normalizedVideo = normalizeM4sIfNeeded(videoInput)
-                    val normalizedAudio = normalizeM4sIfNeeded(audioInput)
-                    val outputStem = sourcePair?.title?.let(::safeFileName) ?: "converted_video"
-                    val output = File(dir, "${outputStem}_$stamp.mp4")
-                    Triple(normalizedVideo, normalizedAudio, output)
                 }
             }
 
             if (prepared.isFailure) {
                 converting = false
-                status = "讀取來源檔案失敗：${prepared.exceptionOrNull()?.message ?: "未知錯誤"}"
+                status = "準備串流失敗：${prepared.exceptionOrNull()?.message ?: "未知錯誤"}"
                 return@launch
             }
 
-            val (videoInput, audioInput, output) = prepared.getOrThrow()
+            val streams = prepared.getOrThrow()
             val command = buildString {
                 append("-y ")
-                append("-i ${shellQuote(videoInput.absolutePath)} ")
-                append("-i ${shellQuote(audioInput.absolutePath)} ")
+                append("-i ${shellQuote(streams.video.url)} ")
+                append("-i ${shellQuote(streams.audio.url)} ")
                 append("-map 0:v:0 -map 1:a:0 -c copy -movflags +faststart ")
-                append(shellQuote(output.absolutePath))
+                append(shellQuote(streams.outputUrl))
             }
 
-            status = "正在無損合併音訊與影片…"
+            status = "正在無損合併，輸出只寫入 RAM…"
             FFmpegKit.executeAsync(command) { session ->
                 val success = ReturnCode.isSuccess(session.returnCode)
+                cleanupPreparedInput(streams.video)
+                cleanupPreparedInput(streams.audio)
                 scope.launch {
                     converting = false
-                    if (success && output.exists() && output.length() > 0L) {
-                        outputFile = output
-                        outputName = output.name
-                        status = "轉換完成！${formatBytes(output.length())}，已保存在 App 內部儲存空間。"
+                    val resultSize = RamOutputStore.size()
+                    if (success && resultSize > 0L) {
+                        outputReady = true
+                        outputSizeBytes = resultSize
+                        outputName = "${sourcePair?.title?.let(::safeFileName) ?: "converted_video"}.mp4"
+                        status = "轉換完成：${formatBytes(resultSize)}。目前只存在 RAM，匯出或分享都不會先建立 App 內的影片副本。"
                     } else {
+                        RamOutputStore.reset()
                         val log = session.allLogsAsString.orEmpty()
-                        status = "FFmpeg 合併失敗。請檢查 M4S 檔案是否完整及其容器格式。\n${log.takeLast(1400)}"
+                        status = if (log.contains("No space left", ignoreCase = true) ||
+                            log.contains("ENOSPC", ignoreCase = true)
+                        ) {
+                            "輸出超過 RAM 上限（${formatBytes(RamOutputStore.MAX_BYTES)}），已中止並清除記憶體資料。較大的影片請改用其他方式處理。"
+                        } else {
+                            "FFmpeg 合併失敗。請檢查來源檔案及容器格式。\n${log.takeLast(1400)}"
+                        }
                     }
                 }
             }
         }
     }
-
     MaterialTheme(colorScheme = darkColorScheme()) {
         Scaffold(
             topBar = {
@@ -519,7 +560,12 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             if (converting) {
                                 LinearProgressIndicator(Modifier.fillMaxWidth())
                             }
-                            if (outputFile != null) {
+                            if (outputReady) {
+                                Text(
+                                    "RAM 暫存 · ${formatBytes(outputSizeBytes)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
                                         onClick = { shareOutput() },
@@ -637,6 +683,29 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                 }
             )
         }
+
+        if (pendingLargeConversion != null) {
+            val pending = pendingLargeConversion
+            AlertDialog(
+                onDismissRequest = { pendingLargeConversion = null },
+                title = { Text("大型影片 RAM 警告") },
+                text = {
+                    Text(
+                        "來源檔案合計約 ${formatBytes(pending?.sourceBytes ?: 0L)}。轉換輸出會完整保留在 RAM，硬上限為 ${formatBytes(RamOutputStore.MAX_BYTES)}；如果轉換結果超過上限，會中止，不會偷偷改寫到磁碟。"
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val request = pendingLargeConversion
+                        pendingLargeConversion = null
+                        if (request != null) startConversion(request.pair, allowLarge = true)
+                    }) { Text("仍要轉換") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingLargeConversion = null }) { Text("取消") }
+                }
+            )
+        }
     }
 }
 
@@ -645,8 +714,7 @@ private fun MediaThumbnail(pair: MediaPair, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val cacheKey = remember(pair.coverFile, pair.coverUri, pair.coverUrl) {
         when {
-            pair.coverFile != null ->
-                "file:${pair.coverFile.absolutePath}:${pair.coverFile.length()}:${pair.coverFile.lastModified()}"
+            pair.coverBytes != null -> "bytes:${pair.stableKey}"
             pair.coverUri != null -> "uri:${pair.coverUri}"
             else -> "url:${pair.coverUrl.orEmpty()}"
         }
@@ -685,13 +753,13 @@ private fun loadCachedThumbnail(context: Context, pair: MediaPair, cacheKey: Str
 
     val bitmap = runCatching {
         when {
-            pair.coverFile?.isFile == true ->
-                decodeSampledBitmap { pair.coverFile.inputStream() }
+            pair.coverBytes != null ->
+                decodeSampledBitmap { ByteArrayInputStream(pair.coverBytes) }
             pair.coverUri != null ->
                 decodeSampledBitmap { context.contentResolver.openInputStream(pair.coverUri) }
             !pair.coverUrl.isNullOrBlank() -> {
-                val cachedFile = downloadThumbnailToCache(context, pair.coverUrl)
-                cachedFile?.let { decodeSampledBitmap { it.inputStream() } }
+                val imageBytes = downloadThumbnailToMemory(pair.coverUrl)
+                imageBytes?.let { decodeSampledBitmap { ByteArrayInputStream(it) } }
             }
             else -> null
         }
@@ -723,35 +791,15 @@ private fun decodeSampledBitmap(openStream: () -> InputStream?): Bitmap? {
     return openStream()?.use { BitmapFactory.decodeStream(it, null, options) }
 }
 
-private fun downloadThumbnailToCache(context: Context, imageUrl: String): File? {
-    val directory = File(context.cacheDir, "remote-thumbnails").apply { mkdirs() }
-    val digest = MessageDigest.getInstance("SHA-256")
-        .digest(imageUrl.toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
-    val target = File(directory, "$digest.jpg")
-    if (target.isFile && target.length() > 0L) return target
-
-    val temporary = File(directory, "$digest.tmp")
+private fun downloadThumbnailToMemory(imageUrl: String): ByteArray? {
     val connection = URL(imageUrl).openConnection() as? HttpURLConnection ?: return null
-    try {
+    return try {
         connection.connectTimeout = 5000
         connection.readTimeout = 5000
         connection.instanceFollowRedirects = true
         connection.connect()
         if (connection.responseCode !in 200..299) return null
-        connection.inputStream.use { input ->
-            temporary.outputStream().use { output -> input.copyTo(output) }
-        }
-        if (temporary.length() <= 0L) {
-            temporary.delete()
-            return null
-        }
-        if (target.exists()) target.delete()
-        if (!temporary.renameTo(target)) {
-            temporary.copyTo(target, overwrite = true)
-            temporary.delete()
-        }
-        return target.takeIf { it.isFile && it.length() > 0L }
+        connection.inputStream.use { input -> input.readBytes() }
     } finally {
         connection.disconnect()
     }
