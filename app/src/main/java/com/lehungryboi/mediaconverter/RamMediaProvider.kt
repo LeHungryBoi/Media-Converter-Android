@@ -46,7 +46,7 @@ class RamMediaProvider : ContentProvider() {
             columns.forEach { column ->
                 row.add(
                     when (column) {
-                        OpenableColumns.DISPLAY_NAME -> "converted_video.mp4"
+                        OpenableColumns.DISPLAY_NAME -> RamOutputStore.displayName()
                         OpenableColumns.SIZE -> RamOutputStore.size()
                         else -> null
                     }
@@ -134,11 +134,19 @@ internal object RamOutputStore {
     private val lock = Any()
     private val pages = ArrayList<ByteArray?>()
     private var currentSize = 0L
+    private var currentDisplayName = "converted_video.mp4"
 
     fun reset() = synchronized(lock) {
         pages.clear()
         currentSize = 0L
+        currentDisplayName = "converted_video.mp4"
     }
+
+    fun setDisplayName(value: String) = synchronized(lock) {
+        currentDisplayName = value
+    }
+
+    fun displayName(): String = synchronized(lock) { currentDisplayName }
 
     fun size(): Long = synchronized(lock) { currentSize }
 
