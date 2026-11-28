@@ -475,6 +475,8 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             ),
                             modifier = Modifier.padding(end = 8.dp)
                         ) {
+                            Icon(Icons.Default.Share, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
                             Text(
                                 when {
                                     converting -> "合併中…"
@@ -612,11 +614,6 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                 if (status.startsWith("已匯出") || status.startsWith("匯出失敗")) {
                                     Text(status, style = MaterialTheme.typography.bodySmall)
                                 }
-                                Text(
-                                    "分享選單已在合併完成時自動開啟；也可以從右上角再次分享。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
                             }
                         }
                     }
