@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Process
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -34,7 +36,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private data class MediaPair(val title: String, val video: Uri, val audio: Uri, val detail: String)
+private const val PILIPLUS_DOWNLOAD_DIR =
+    "/storage/emulated/0/Android/data/com.example.piliplus/files/download"
+
+private data class MediaPair(
+    val title: String,
+    val detail: String,
+    val videoUri: Uri? = null,
+    val audioUri: Uri? = null,
+    val videoPath: String? = null,
+    val audioPath: String? = null
+)
+
+private data class RootCommandResult(val exitCode: Int, val output: String)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -55,9 +69,42 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     var audioUri by remember { mutableStateOf(incoming.second) }
     var scanning by remember { mutableStateOf(false) }
     var converting by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf(if (incoming.first != null || incoming.second != null) "已接收分享檔案。確認音訊與影片來源後即可合併。" else "選擇可存取的下載資料夾，或從檔案管理器分享音訊與影片。") }
+    var status by remember {
+        mutableStateOf(
+            if (incoming.first != null || incoming.second != null) {
+                "已接收分享檔案。確認兩個來源後即可合併。"
+            } else {
+                "使用 Root 掃描 PiliPlus 下載目錄，或手動選取影音檔案。"
+            }
+        )
+    }
     var outputFile by remember { mutableStateOf<File?>(null) }
     var outputName by remember { mutableStateOf("converted_video.mp4") }
+
+    fun scanWithRoot() {
+        if (scanning || converting) return
+        scanning = true
+        pairs = emptyList()
+        selected = null
+        status = "正在請求 Root 權限並掃描 PiliPlus…"
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { scanPiliPlusWithRoot() }
+            }
+            scanning = false
+            result.onSuccess { found ->
+                pairs = found
+                selected = found.firstOrNull()
+                status = if (found.isEmpty()) {
+                    "Root 掃描成功，但目錄中沒有找到完整的 video.m4s + audio.m4s 配對。"
+                } else {
+                    "Root 掃描完成，找到 ${found.size} 組影音。"
+                }
+            }.onFailure { error ->
+                status = "Root 掃描失敗：${error.message ?: error.javaClass.simpleName}"
+            }
+        }
+    }
 
     fun shareOutput() {
         val file = outputFile ?: return
@@ -73,29 +120,41 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
         if (treeUri != null) {
             runCatching {
-                context.contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
             }
             scanning = true
-            status = "正在掃描下載資料夾…"
+            status = "正在掃描選取的資料夾…"
             scope.launch {
-                val found = withContext(Dispatchers.IO) { scanPiliPlusFolder(context, treeUri) }
-                pairs = found
-                selected = found.firstOrNull()
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { scanPiliPlusFolder(context, treeUri) }
+                }
                 scanning = false
-                status = if (found.isEmpty()) "沒有找到可合併的 video.m4s + audio.m4s。" else "找到 ${found.size} 組可合併的影音。"
+                result.onSuccess { found ->
+                    pairs = found
+                    selected = found.firstOrNull()
+                    status = if (found.isEmpty()) {
+                        "沒有找到可合併的 video.m4s + audio.m4s。"
+                    } else {
+                        "找到 ${found.size} 組可合併的影音。"
+                    }
+                }.onFailure {
+                    status = "資料夾掃描失敗：${it.message ?: "未知錯誤"}"
+                }
             }
         }
     }
+
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             videoUri = uri
             status = "已選擇影片來源。"
         }
     }
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             audioUri = uri
             status = "已選擇音訊來源。"
         }
@@ -104,56 +163,93 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         val source = outputFile
         if (uri != null && source != null) {
             scope.launch {
-                val ok = withContext(Dispatchers.IO) {
+                val result = withContext(Dispatchers.IO) {
                     runCatching {
-                        val output = context.contentResolver.openOutputStream(uri) ?: error("無法建立輸出檔案")
-                        output.use { stream -> source.inputStream().use { it.copyTo(stream) } }
-                    }.isSuccess
+                        val output = context.contentResolver.openOutputStream(uri)
+                            ?: error("無法建立輸出檔案")
+                        output.use { stream ->
+                            source.inputStream().use { input -> input.copyTo(stream) }
+                        }
+                    }
                 }
-                status = if (ok) "已儲存到選擇的位置。" else "儲存失敗。"
+                status = if (result.isSuccess) {
+                    "已儲存到選擇的位置。"
+                } else {
+                    "儲存失敗：${result.exceptionOrNull()?.message ?: "未知錯誤"}"
+                }
             }
         }
     }
 
     fun startConversion(pair: MediaPair? = selected) {
-        val video = pair?.video ?: videoUri
-        val audio = pair?.audio ?: audioUri
-        if (video == null || audio == null || converting) {
+        if (converting) return
+        val sourcePair = pair
+        val sourceVideoUri = sourcePair?.videoUri ?: if (sourcePair == null) videoUri else null
+        val sourceAudioUri = sourcePair?.audioUri ?: if (sourcePair == null) audioUri else null
+        val sourceVideoPath = sourcePair?.videoPath
+        val sourceAudioPath = sourcePair?.audioPath
+
+        val hasVideo = sourceVideoPath != null || sourceVideoUri != null
+        val hasAudio = sourceAudioPath != null || sourceAudioUri != null
+        if (!hasVideo || !hasAudio) {
             status = "請先選擇一組影片與音訊。"
             return
         }
+
         converting = true
         outputFile = null
         status = "正在準備來源檔案…"
         scope.launch {
             val prepared = withContext(Dispatchers.IO) {
                 runCatching {
-                    val dir = File(context.cacheDir, "converted").apply { mkdirs() }
+                    val dir = File(context.filesDir, "converted").apply { mkdirs() }
                     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                    val v = copyUriToCache(context, video, File(dir, "video_input.m4s"))
-                    val a = copyUriToCache(context, audio, File(dir, "audio_input.m4s"))
-                    Triple(v, a, File(dir, "media_$stamp.mp4"))
+                    val videoInput = File(dir, "video_input.m4s")
+                    val audioInput = File(dir, "audio_input.m4s")
+
+                    if (sourceVideoPath != null) {
+                        copyRootFileToApp(sourceVideoPath, videoInput)
+                    } else {
+                        copyUriToFile(context, requireNotNull(sourceVideoUri), videoInput)
+                    }
+                    if (sourceAudioPath != null) {
+                        copyRootFileToApp(sourceAudioPath, audioInput)
+                    } else {
+                        copyUriToFile(context, requireNotNull(sourceAudioUri), audioInput)
+                    }
+
+                    val output = File(dir, "media_$stamp.mp4")
+                    Triple(videoInput, audioInput, output)
                 }
             }
+
             if (prepared.isFailure) {
                 converting = false
-                status = "讀取來源檔案失敗：${prepared.exceptionOrNull()?.localizedMessage ?: "未知錯誤"}"
+                status = "讀取來源檔案失敗：${prepared.exceptionOrNull()?.message ?: "未知錯誤"}"
                 return@launch
             }
-            val (v, a, out) = prepared.getOrThrow()
-            val command = "-y -i ${shellQuote(v.absolutePath)} -i ${shellQuote(a.absolutePath)} -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart ${shellQuote(out.absolutePath)}"
-            status = "正在合併音訊與影片…"
+
+            val (videoInput, audioInput, output) = prepared.getOrThrow()
+            val command = buildString {
+                append("-y ")
+                append("-i ${shellQuote(videoInput.absolutePath)} ")
+                append("-i ${shellQuote(audioInput.absolutePath)} ")
+                append("-map 0:v:0 -map 1:a:0 -c copy -movflags +faststart ")
+                append(shellQuote(output.absolutePath))
+            }
+
+            status = "正在無損合併音訊與影片…"
             FFmpegKit.executeAsync(command) { session ->
                 val success = ReturnCode.isSuccess(session.returnCode)
                 scope.launch {
                     converting = false
-                    if (success && out.exists() && out.length() > 0L) {
-                        outputFile = out
-                        outputName = out.name
-                        status = "轉換完成！檔案大小：${formatBytes(out.length())}"
+                    if (success && output.exists() && output.length() > 0L) {
+                        outputFile = output
+                        outputName = output.name
+                        status = "轉換完成！${formatBytes(output.length())}，已保存在 App 內部儲存空間。"
                     } else {
                         val log = session.allLogsAsString.orEmpty()
-                        status = "轉換失敗。來源可能缺少初始化資料，或影音編碼不相容。\n${log.takeLast(1000)}"
+                        status = "FFmpeg 合併失敗。請檢查 M4S 檔案是否完整及其容器格式。\n${log.takeLast(1400)}"
                     }
                 }
             }
@@ -161,90 +257,174 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     }
 
     MaterialTheme(colorScheme = darkColorScheme()) {
-        Scaffold(topBar = {
-            TopAppBar(
-                title = { Text("Media Converter", fontWeight = FontWeight.Bold) },
-                actions = {
-                    IconButton(onClick = { folderPicker.launch(null) }) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = "選擇下載資料夾")
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text("Media Converter", fontWeight = FontWeight.Bold) },
+                    actions = {
+                        IconButton(onClick = { scanWithRoot() }, enabled = !scanning && !converting) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = "Root 掃描 PiliPlus")
+                        }
                     }
-                }
-            )
-        }) { padding ->
+                )
+            }
+        ) { padding ->
             LazyColumn(
                 modifier = Modifier.fillMaxSize().padding(padding),
                 contentPadding = PaddingValues(18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 item {
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("快速合併", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                            Text("將分開下載的音訊與影片合併成單一 MP4。使用 Stream Copy，不重新壓縮。")
-                            Button(onClick = { folderPicker.launch(null) }, modifier = Modifier.fillMaxWidth(), enabled = !scanning && !converting) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+                    ) {
+                        Column(
+                            Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                "快速合併",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text("直接讀取 PiliPlus 的分離式 DASH 音訊與影片，無損重新封裝成單一 MP4。")
+                            Button(
+                                onClick = { scanWithRoot() },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !scanning && !converting
+                            ) {
                                 Icon(Icons.Default.FolderOpen, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
-                                Text(if (scanning) "掃描中…" else "掃描可存取的下載資料夾")
+                                Text(if (scanning) "Root 掃描中…" else "Root 掃描 PiliPlus 下載")
                             }
+                            OutlinedButton(
+                                onClick = { folderPicker.launch(null) },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !scanning && !converting
+                            ) {
+                                Text("改用 Android 資料夾選擇器")
+                            }
+                            Text(
+                                "Root 路徑：$PILIPLUS_DOWNLOAD_DIR",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
+
                 if (pairs.isNotEmpty()) {
-                    item { Text("找到的影片（${pairs.size}）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
+                    item {
+                        Text(
+                            "找到的影片（${pairs.size}）",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                     items(pairs) { pair ->
                         Card(
                             onClick = { selected = pair },
                             colors = CardDefaults.cardColors(
-                                containerColor = if (selected == pair) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+                                containerColor = if (selected == pair) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                }
                             )
                         ) {
-                            Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Icon(Icons.Default.VideoFile, contentDescription = null)
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(pair.title, fontWeight = FontWeight.Medium)
                                     Text(pair.detail, style = MaterialTheme.typography.bodySmall)
                                 }
-                                RadioButton(selected == pair, onClick = { selected = pair })
+                                RadioButton(
+                                    selected = selected == pair,
+                                    onClick = { selected = pair }
+                                )
                             }
                         }
                     }
+                    item {
+                        Button(
+                            onClick = { startConversion(selected) },
+                            modifier = Modifier.fillMaxWidth().height(54.dp),
+                            enabled = selected != null && !converting
+                        ) {
+                            Text(if (converting) "轉換中…" else "合併選取的影片")
+                        }
+                    }
                 }
+
                 item {
                     OutlinedCard {
-                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("手動選擇檔案", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                            OutlinedButton(onClick = { videoPicker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                "手動選擇檔案",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            OutlinedButton(
+                                onClick = { videoPicker.launch(arrayOf("*/*")) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
                                 Text(if (videoUri == null) "選擇 video.m4s / 影片" else "已選擇影片來源")
                             }
-                            OutlinedButton(onClick = { audioPicker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = { audioPicker.launch(arrayOf("*/*")) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
                                 Text(if (audioUri == null) "選擇 audio.m4s / 音訊" else "已選擇音訊來源")
                             }
-                            Button(onClick = { startConversion(null) }, modifier = Modifier.fillMaxWidth(), enabled = videoUri != null && audioUri != null && !converting) {
+                            Button(
+                                onClick = { startConversion(null) },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = videoUri != null && audioUri != null && !converting
+                            ) {
                                 Text("合併手動選取的檔案")
                             }
                         }
                     }
                 }
-                item {
-                    Button(onClick = { startConversion() }, modifier = Modifier.fillMaxWidth().height(54.dp), enabled = selected != null && !converting) {
-                        Text(if (converting) "轉換中…" else "合併選取的影片")
-                    }
-                }
+
                 item {
                     Card {
-                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("狀態", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Column(
+                            Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "狀態",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
                             Text(status, style = MaterialTheme.typography.bodyMedium)
-                            if (converting) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            if (converting) {
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                            }
                             if (outputFile != null) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick = { shareOutput() }, modifier = Modifier.weight(1f)) {
+                                    Button(
+                                        onClick = { shareOutput() },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
                                         Icon(Icons.Default.Share, contentDescription = null)
                                         Spacer(Modifier.width(6.dp))
                                         Text("分享")
                                     }
-                                    OutlinedButton(onClick = { savePicker.launch(outputName) }, modifier = Modifier.weight(1f)) {
+                                    OutlinedButton(
+                                        onClick = { savePicker.launch(outputName) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
                                         Text("另存檔案")
                                     }
                                 }
@@ -252,16 +432,77 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         }
                     }
                 }
-                item {
-                    Text(
-                        "提示：Android 11 以上通常會封鎖一般 App 直接瀏覽 Android/data。若 PiliPlus 無法直接分享，請用有權限的檔案管理器同時分享 audio.m4s 與 video.m4s。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
             }
         }
     }
+}
+
+private fun scanPiliPlusWithRoot(): List<MediaPair> {
+    val root = PILIPLUS_DOWNLOAD_DIR
+    val identity = runRootCommand("id")
+    check(identity.exitCode == 0 && identity.output.contains("uid=0")) {
+        "沒有取得 Root 權限。請在 Magisk / KernelSU 的授權視窗允許 Media Converter。輸出：${identity.output.take(300)}"
+    }
+
+    val command = """
+        [ -d ${shellQuote(root)} ] || { echo PILIPLUS_DOWNLOAD_DIR_NOT_FOUND; exit 44; }
+        find ${shellQuote(root)} -mindepth 4 -maxdepth 4 -type f \( -name 'video.m4s' -o -name 'audio.m4s' \) -print
+    """.trimIndent()
+    val result = runRootCommand(command)
+    check(result.exitCode == 0) {
+        if (result.output.contains("PILIPLUS_DOWNLOAD_DIR_NOT_FOUND")) {
+            "找不到 PiliPlus 下載目錄：$root"
+        } else {
+            "Root 目錄掃描失敗（exit ${result.exitCode}）：${result.output.take(500)}"
+        }
+    }
+
+    val paths = result.output.lineSequence()
+        .map { it.trim() }
+        .filter { it.endsWith("/video.m4s") || it.endsWith("/audio.m4s") }
+        .toList()
+
+    return paths.groupBy { File(it).parent }.mapNotNull { (directory, members) ->
+        val video = members.firstOrNull { it.endsWith("/video.m4s") } ?: return@mapNotNull null
+        val audio = members.firstOrNull { it.endsWith("/audio.m4s") } ?: return@mapNotNull null
+        val quality = File(directory).name
+        val cid = File(directory).parentFile?.name.orEmpty()
+        val videoId = File(directory).parentFile?.parentFile?.name.orEmpty()
+        MediaPair(
+            title = "$videoId · $cid",
+            detail = "畫質 ID $quality · Root 直接讀取",
+            videoPath = video,
+            audioPath = audio
+        )
+    }.sortedBy { it.title }
+}
+
+private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> {
+    val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
+    val found = mutableListOf<MediaPair>()
+    root.listFiles()
+        .filter { it.isDirectory && it.name.orEmpty().matches(Regex("\\d{10,20}")) }
+        .forEach { videoDir ->
+            videoDir.listFiles()
+                .filter { it.isDirectory && it.name.orEmpty().startsWith("c_") }
+                .forEach { cidDir ->
+                    cidDir.listFiles()
+                        .filter { it.isDirectory && it.name.orEmpty().matches(Regex("\\d+")) }
+                        .forEach { qualityDir ->
+                            val video = qualityDir.findFile("video.m4s")
+                            val audio = qualityDir.findFile("audio.m4s")
+                            if (video != null && audio != null && video.isFile && audio.isFile) {
+                                found += MediaPair(
+                                    title = "${videoDir.name} · ${cidDir.name}",
+                                    detail = "畫質 ID ${qualityDir.name} · SAF",
+                                    videoUri = video.uri,
+                                    audioUri = audio.uri
+                                )
+                            }
+                        }
+                }
+        }
+    return found
 }
 
 private fun classifyIncomingUris(context: Context, intent: Intent?): Pair<Uri?, Uri?> {
@@ -271,23 +512,34 @@ private fun classifyIncomingUris(context: Context, intent: Intent?): Pair<Uri?, 
         Intent.ACTION_SEND -> {
             @Suppress("DEPRECATION")
             (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))?.let(uris::add)
-            intent.clipData?.let { clip -> for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add) }
+            intent.clipData?.let { clip ->
+                for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add)
+            }
         }
         Intent.ACTION_SEND_MULTIPLE -> {
             @Suppress("DEPRECATION")
             (intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM))?.let(uris::addAll)
-            intent.clipData?.let { clip -> for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add) }
+            intent.clipData?.let { clip ->
+                for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add)
+            }
         }
     }
-    val unique = uris.distinct()
+
     var video: Uri? = null
     var audio: Uri? = null
-    unique.forEach { uri ->
+    uris.distinct().forEach { uri ->
         val name = runCatching {
-            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0).orEmpty() else ""
             }.orEmpty()
         }.getOrDefault("").lowercase(Locale.ROOT)
+
         when {
             name.contains("video") || name.endsWith(".mp4") || name.endsWith(".mkv") || name.endsWith(".mov") -> video = uri
             name.contains("audio") || name.endsWith(".m4a") || name.endsWith(".aac") || name.endsWith(".mp3") -> audio = uri
@@ -298,35 +550,34 @@ private fun classifyIncomingUris(context: Context, intent: Intent?): Pair<Uri?, 
     return video to audio
 }
 
-private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> {
-    val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
-    val found = mutableListOf<MediaPair>()
-    root.listFiles().filter { it.isDirectory && it.name.orEmpty().matches(Regex("\\d{10,20}")) }.forEach { videoDir ->
-        videoDir.listFiles().filter { it.isDirectory && it.name.orEmpty().startsWith("c_") }.forEach { cidDir ->
-            cidDir.listFiles().filter { it.isDirectory && it.name.orEmpty().matches(Regex("\\d+")) }.forEach { qualityDir ->
-                val video = qualityDir.findFile("video.m4s")
-                val audio = qualityDir.findFile("audio.m4s")
-                if (video != null && audio != null && video.isFile && audio.isFile) {
-                    found += MediaPair(
-                        title = "${videoDir.name} · ${cidDir.name}",
-                        video = video.uri,
-                        audio = audio.uri,
-                        detail = "畫質 ID ${qualityDir.name}"
-                    )
-                }
-            }
-        }
-    }
-    return found
-}
-
-private fun copyUriToCache(context: Context, uri: Uri, target: File): File {
+private fun copyUriToFile(context: Context, uri: Uri, target: File) {
     val input = context.contentResolver.openInputStream(uri) ?: error("無法開啟來源檔案")
     input.use { source -> target.outputStream().use { source.copyTo(it) } }
-    return target
 }
 
-private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+private fun copyRootFileToApp(sourcePath: String, target: File) {
+    val uid = Process.myUid()
+    val command = "cp -- ${shellQuote(sourcePath)} ${shellQuote(target.absolutePath)} && " +
+        "chown $uid:$uid ${shellQuote(target.absolutePath)} && " +
+        "chmod 600 ${shellQuote(target.absolutePath)}"
+    val result = runRootCommand(command)
+    check(result.exitCode == 0 && target.exists() && target.length() > 0L) {
+        "Root 無法讀取來源檔案：$sourcePath。 ${result.output.take(400)}"
+    }
+}
+
+private fun runRootCommand(command: String): RootCommandResult {
+    val process = ProcessBuilder("su", "-c", command)
+        .redirectErrorStream(true)
+        .start()
+    val output = process.inputStream.bufferedReader().use { it.readText() }
+    val exitCode = process.waitFor()
+    return RootCommandResult(exitCode, output)
+}
+
+private fun shellQuote(value: String): String =
+    "'" + value.replace("'", "'\\''") + "'"
+
 private fun formatBytes(bytes: Long): String = if (bytes >= 1024L * 1024L) {
     String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
 } else {
