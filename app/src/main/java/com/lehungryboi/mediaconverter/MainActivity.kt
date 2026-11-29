@@ -192,7 +192,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     var outputSizeBytes by remember { mutableStateOf(0L) }
     var outputName by remember { mutableStateOf("converted_video.mp4") }
     var outputSessionId by remember { mutableStateOf<String?>(null) }
-    var pendingSaveSessionId by remember { mutableStateOf<String?>(null) }
+    var pendingExportPair by remember { mutableStateOf<MediaPair?>(null) }
     var memoryDialogOpen by remember { mutableStateOf(false) }
     var memorySnapshot by remember { mutableStateOf(sampleMemorySnapshot()) }
     var pendingLargeConversion by remember { mutableStateOf<PendingConversion?>(null) }
@@ -279,30 +279,14 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         }
     }
 
-    val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")) { uri ->
-        if (uri != null && outputReady) {
-            scope.launch {
-                val result = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val output = context.contentResolver.openOutputStream(uri)
-                            ?: error("無法建立輸出檔案")
-                        val sessionId = pendingSaveSessionId
-                            ?: error("找不到目前的 RAM 輸出 session")
-                        output.use { stream -> RamOutputStore.copyTo(sessionId, stream) }
-                    }
-                }
-                status = if (result.isSuccess) {
-                    "已匯出到選擇的位置。"
-                } else {
-                    "匯出失敗：${result.exceptionOrNull()?.message ?: "未知錯誤"}"
-                }
-            }
-        }
-    }
-
-    fun startConversion(pair: MediaPair? = selected, allowLarge: Boolean = false) {
+    fun startConversion(
+        pair: MediaPair?,
+        exportUri: Uri? = null,
+        allowLarge: Boolean = false
+    ) {
         if (converting) return
-        shareAfterConversion = true
+        val isExport = exportUri != null
+        shareAfterConversion = !isExport
         val sourcePair = pair
         val sourceVideoUri = sourcePair?.videoUri ?: if (sourcePair == null) videoUri else null
         val sourceAudioUri = sourcePair?.audioUri ?: if (sourcePair == null) audioUri else null
@@ -321,24 +305,29 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
             (sourceVideoUri?.let { queryUriSize(context, it) } ?: 0L) +
                 (sourceAudioUri?.let { queryUriSize(context, it) } ?: 0L)
         }
-        if (sourceBytes > RamOutputStore.MAX_BYTES) {
+
+        // Only the Share route stores the complete output in RAM and is subject to
+        // the RAM output limits. Export writes directly to the user-selected SAF URI.
+        if (!isExport && sourceBytes > RamOutputStore.MAX_BYTES) {
             shareAfterConversion = false
-            status = "這組來源約 ${formatBytes(sourceBytes)}，超過純 RAM 模式的 ${formatBytes(RamOutputStore.MAX_BYTES)} 上限。為避免 App 被記憶體不足殺掉，這次不會啟動轉換。"
+            status = "這組來源約 ${formatBytes(sourceBytes)}，超過純 RAM 分享模式的 ${formatBytes(RamOutputStore.MAX_BYTES)} 上限。請改用匯出，直接寫入所選位置。"
             return
         }
-        if (sourceBytes > RAM_WARNING_BYTES && !allowLarge) {
+        if (!isExport && sourceBytes > RAM_WARNING_BYTES && !allowLarge) {
             pendingLargeConversion = PendingConversion(sourcePair, sourceBytes)
             return
         }
 
         converting = true
-        outputReady = false
-        outputSourceKey = null
-        outputSizeBytes = 0L
-        val sessionId = RamOutputStore.createSession()
-        outputSessionId = sessionId
-        pendingSaveSessionId = null
-        status = "正在建立來源串流…"
+        if (!isExport) {
+            outputReady = false
+            outputSourceKey = null
+            outputSizeBytes = 0L
+        }
+        val sessionId = if (isExport) null else RamOutputStore.createSession().also {
+            outputSessionId = it
+        }
+        status = if (isExport) "正在建立匯出串流…" else "正在建立來源串流…"
         scope.launch {
             val prepared = withContext(Dispatchers.IO) {
                 runCatching {
@@ -353,12 +342,18 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         val preparedAudio = prepareFfmpegInput(
                             context, sourceAudioPath, sourceAudioUri, audioSkip, "audio"
                         )
-                        val outputUrl = FFmpegKitConfig.getSafParameter(
-                            context,
-                            RamMediaProvider.contentUri(context, sessionId),
-                            "rw"
-                        )
-                        check(outputUrl.isNotBlank()) { "無法建立 RAM 輸出串流。" }
+                        val outputUrl = if (exportUri != null) {
+                            FFmpegKitConfig.getSafParameter(context, exportUri, "rw")
+                        } else {
+                            FFmpegKitConfig.getSafParameter(
+                                context,
+                                RamMediaProvider.contentUri(context, requireNotNull(sessionId)),
+                                "rw"
+                            )
+                        }
+                        check(outputUrl.isNotBlank()) {
+                            if (isExport) "無法開啟選擇的匯出位置。" else "無法建立 RAM 輸出串流。"
+                        }
                         PreparedConversion(preparedVideo, preparedAudio, outputUrl)
                     } catch (error: Throwable) {
                         cleanupPreparedInput(preparedVideo)
@@ -370,9 +365,15 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
             if (prepared.isFailure) {
                 converting = false
                 shareAfterConversion = false
-                RamOutputStore.requestReleaseAllForSession(sessionId)
-                outputSessionId = null
-                status = "準備串流失敗：${prepared.exceptionOrNull()?.message ?: "未知錯誤"}"
+                sessionId?.let {
+                    RamOutputStore.requestReleaseAllForSession(it)
+                    if (outputSessionId == it) outputSessionId = null
+                }
+                status = if (isExport) {
+                    "匯出準備失敗：${prepared.exceptionOrNull()?.message ?: "未知錯誤"}"
+                } else {
+                    "準備串流失敗：${prepared.exceptionOrNull()?.message ?: "未知錯誤"}"
+                }
                 return@launch
             }
 
@@ -385,41 +386,74 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                 append(shellQuote(streams.outputUrl))
             }
 
-            status = "正在無損合併，輸出只寫入 RAM…"
+            status = if (isExport) {
+                "正在無損合併並直接匯出到所選位置…"
+            } else {
+                "正在無損合併，輸出只寫入 RAM…"
+            }
             FFmpegKit.executeAsync(command) { session ->
                 val success = ReturnCode.isSuccess(session.returnCode)
                 cleanupPreparedInput(streams.video)
                 cleanupPreparedInput(streams.audio)
                 scope.launch {
                     converting = false
-                    val resultSize = runCatching { RamOutputStore.size(sessionId) }.getOrDefault(0L)
-                    if (success && resultSize > 0L) {
-                        outputReady = true
-                        outputSourceKey = sourcePair?.stableKey ?: "incoming:${sourceVideoUri}|${sourceAudioUri}"
-                        outputSizeBytes = resultSize
-                        outputName = "${sourcePair?.title?.let(::safeFileName) ?: "converted_video"}.mp4"
-                        RamOutputStore.setDisplayName(sessionId, outputName)
-                        status = "轉換完成：${formatBytes(resultSize)}。目前只存在 RAM，匯出或分享都不會先建立 App 內的影片副本。"
-                        if (shareAfterConversion) {
+                    val resultSize = if (sessionId != null) {
+                        runCatching { RamOutputStore.size(sessionId) }.getOrDefault(0L)
+                    } else {
+                        exportUri?.let { queryUriSize(context, it) } ?: 0L
+                    }
+                    if (success && (isExport || resultSize > 0L)) {
+                        if (isExport) {
                             shareAfterConversion = false
-                            shareOutput()
+                            status = if (resultSize > 0L) {
+                                "已匯出：${formatBytes(resultSize)}。"
+                            } else {
+                                "已完成匯出。"
+                            }
+                        } else {
+                            outputReady = true
+                            outputSourceKey = sourcePair?.stableKey ?: "incoming:${sourceVideoUri}|${sourceAudioUri}"
+                            outputSizeBytes = resultSize
+                            outputName = "${sourcePair?.title?.let(::safeFileName) ?: "converted_video"}.mp4"
+                            RamOutputStore.setDisplayName(requireNotNull(sessionId), outputName)
+                            status = "轉換完成：${formatBytes(resultSize)}。目前只存在 RAM，可直接分享。"
+                            if (shareAfterConversion) {
+                                shareAfterConversion = false
+                                shareOutput()
+                            }
                         }
                     } else {
                         shareAfterConversion = false
-                        outputSourceKey = null
-                        RamOutputStore.requestReleaseAllForSession(sessionId)
-                        if (outputSessionId == sessionId) outputSessionId = null
+                        sessionId?.let {
+                            RamOutputStore.requestReleaseAllForSession(it)
+                            if (outputSessionId == it) outputSessionId = null
+                        }
                         val log = session.allLogsAsString.orEmpty()
-                        status = if (log.contains("No space left", ignoreCase = true) ||
+                        val noSpace = log.contains("No space left", ignoreCase = true) ||
                             log.contains("ENOSPC", ignoreCase = true)
-                        ) {
-                            "RAM 輸出容量不足（單一影片上限 ${formatBytes(RamOutputStore.MAX_BYTES)}，所有保留輸出合計上限 ${formatBytes(RamOutputStore.MAX_TOTAL_BYTES)}）。已中止這次轉換。"
-                        } else {
-                            "FFmpeg 合併失敗。請檢查來源檔案及容器格式。\n${log.takeLast(1400)}"
+                        status = when {
+                            isExport && noSpace ->
+                                "匯出失敗：目的地儲存空間不足。"
+                            isExport ->
+                                "匯出失敗：文件提供者可能不支援 MP4 所需的隨機寫入，或來源格式有問題。\n${log.takeLast(1400)}"
+                            noSpace ->
+                                "RAM 輸出容量不足（單一影片上限 ${formatBytes(RamOutputStore.MAX_BYTES)}，所有保留輸出合計上限 ${formatBytes(RamOutputStore.MAX_TOTAL_BYTES)}）。已中止這次轉換。"
+                            else ->
+                                "FFmpeg 合併失敗。請檢查來源檔案及容器格式。\n${log.takeLast(1400)}"
                         }
                     }
                 }
             }
+        }
+    }
+
+    val exportPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("video/mp4")
+    ) { uri ->
+        val pairToExport = pendingExportPair
+        pendingExportPair = null
+        if (uri != null) {
+            startConversion(pairToExport, exportUri = uri)
         }
     }
     val activeSourceKey = selected?.stableKey
@@ -458,12 +492,13 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     actions = {
                         TextButton(
                             onClick = {
-                                outputSessionId?.let { sessionId ->
-                                    pendingSaveSessionId = sessionId
-                                    savePicker.launch(outputName)
-                                }
+                                pendingExportPair = selected
+                                val fileName = selected?.title?.let(::safeFileName)
+                                    ?: "converted_video"
+                                exportPicker.launch("$fileName.mp4")
                             },
-                            enabled = currentOutputReady && !converting
+                            enabled = !scanning && !converting &&
+                                (selected != null || (videoUri != null && audioUri != null))
                         ) {
                             Text("匯出")
                         }
@@ -485,13 +520,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         ) {
                             Icon(Icons.Default.Share, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
-                            Text(
-                                when {
-                                    converting -> "合併中…"
-                                    currentOutputReady -> "分享"
-                                    else -> "合併分享"
-                                }
-                            )
+                            Text("分享")
                         }
                     }
                 )
