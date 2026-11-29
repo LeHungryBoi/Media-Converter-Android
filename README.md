@@ -21,10 +21,10 @@ A small Android app for combining PiliPlus DASH audio/video streams into a share
 
 1. Launch the app. It automatically scans using the saved scan method.
 2. Browse the video feed, ordered newest first by the video folder's creation timestamp when available. When the filesystem does not expose creation time, Root mode falls back to folder modification time; SAF mode uses the folder modification time and then the media-file timestamps if needed, with parsed titles, cover thumbnails, quality, resolution, and duration.
-3. Select a video. The fixed **合併** action remains in the top-right corner while you scroll the feed.
-4. Share the MP4 immediately or use **另存檔案** to export it.
+3. Select a video. Both **匯出** and **分享** are immediately available in the top bar.
+4. Tap **分享** to merge into RAM and open Android's share sheet, or tap **匯出** to choose a destination and merge directly into that file.
 
-The top bar keeps Settings on the far left, the tappable RAM dashboard beside it, and the merge action on the far right. Use the refresh action to rescan. The scan method is configured once in **Settings**:
+The top bar keeps Settings on the far left, the tappable RAM dashboard beside it, a text-only **匯出** action, refresh, and the prominent **分享** button on the far right. Use refresh to rescan. The scan method is configured once in **Settings**:
 
 - **Root**: directly reads the default PiliPlus download path. This is the default mode.
 - **Android folder access**: select the PiliPlus download folder once through Android's folder picker. The persisted folder permission is reused on future launches.
@@ -54,11 +54,11 @@ The feed parses `entry.json` and `index.json` in memory. Thumbnails are decoded 
 - Android Storage Access Framework folder picker.
 - Video and audio are always taken together from each parsed PiliPlus quality folder; there are no separate video/audio file pickers. The app can still accept an externally shared matched pair.
 - Source `.m4s` files are streamed to FFmpeg; the app does not stage duplicate input files.
-- Each conversion gets its own seekable RAM-backed output session and unique `content://` URI. A later conversion never overwrites a previous session that another app may still be reading.
-- **Share** streams the RAM-backed result to the receiving app. **Save As** is the only path that writes the converted MP4 to persistent storage.
-- Each output is capped at 128 MiB, with a 256 MiB combined cap across retained output sessions. Sources above 64 MiB trigger a warning; sources above the per-output hard cap are rejected.
+- **Share** creates a seekable RAM-backed output session with a unique `content://` URI, then opens Android's share sheet. A later share conversion gets a separate session so it cannot overwrite a result another app may still be reading.
+- **Export** opens Android's Create Document picker first, then FFmpeg writes the MP4 directly to the selected SAF document URI. It does not create a full RAM output session or copy a completed RAM file afterward.
+- The 128 MiB per-output cap, 256 MiB combined RAM cap, and 64 MiB large-source confirmation apply to **Share** only. Direct Export does not use those RAM output limits.
 - The top-bar RAM dashboard refreshes every second. Tap it to inspect app PSS, Java heap, allocated output pages, logical output size, thumbnail bitmap cache, open readers, and sessions awaiting release.
-- **Release video RAM** invalidates retained output sessions for new opens. A file descriptor already opened by a receiving app can finish reading; its buffer is actually reclaimed after the last open descriptor closes. A receiver that has not opened the URI yet will no longer be able to read it after manual release.
+- **Release video RAM** invalidates retained Share output sessions for new opens. A file descriptor already opened by a receiving app can finish reading; its buffer is actually reclaimed after the last open descriptor closes. A receiver that has not opened the URI yet will no longer be able to read it after manual release.
 - All RAM sessions disappear if Android kills the app process. The dashboard is diagnostic, not a way to pin the app in memory.
 
 ## Build
