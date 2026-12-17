@@ -3,18 +3,17 @@ package com.lehungryboi.mediaconverter
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.os.Debug
 import android.provider.OpenableColumns
-import android.util.Base64
-import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
@@ -22,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Refresh
@@ -33,52 +33,25 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.documentfile.provider.DocumentFile
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
-import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Locale
 import java.util.concurrent.TimeUnit
-import org.json.JSONObject
-
-private const val PILIPLUS_DOWNLOAD_DIR =
-    "/storage/emulated/0/Android/data/com.example.piliplus/files/download"
-
-private data class MediaPair(
-    val title: String,
-    val detail: String,
-    val videoUri: Uri? = null,
-    val audioUri: Uri? = null,
-    val videoPath: String? = null,
-    val audioPath: String? = null,
-    val coverUri: Uri? = null,
-    val coverBytes: ByteArray? = null,
-    val coverUrl: String? = null,
-    val sourceSizeBytes: Long = 0L,
-    val videoSkipBytes: Int = 0,
-    val audioSkipBytes: Int = 0,
-    val createdAtMillis: Long = 0L
-) {
-    val stableKey: String
-        get() = videoPath ?: videoUri?.toString() ?: "$title|$detail"
-}
 
 private const val PREFS_NAME = "media_converter_settings"
 private const val PREF_SCAN_MODE = "scan_mode"
@@ -86,24 +59,6 @@ private const val PREF_SCAN_FOLDER_URI = "scan_folder_uri"
 private const val SCAN_MODE_ROOT = "root"
 private const val SCAN_MODE_FOLDER = "folder"
 
-private object ThumbnailMemoryCache {
-    private val cache = object : LruCache<String, Bitmap>(8 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int =
-            (value.byteCount / 1024).coerceAtLeast(1)
-    }
-
-    fun get(key: String): Bitmap? = cache.get(key)
-    fun put(key: String, bitmap: Bitmap) { cache.put(key, bitmap) }
-    fun cacheBytes(): Long = cache.size().toLong() * 1024L
-}
-
-private data class MediaPresentation(
-    val title: String,
-    val detail: String,
-    val coverUrl: String?
-)
-
-private data class RootCommandResult(val exitCode: Int, val output: String)
 private data class PendingConversion(val pair: MediaPair?, val sourceBytes: Long)
 private data class PreparedInput(
     val url: String,
@@ -127,12 +82,15 @@ private data class MemorySnapshot(
     val thumbnailCacheBytes: Long
 )
 
-private fun sampleMemorySnapshot(): MemorySnapshot {
+private fun sampleMemorySnapshot(
+    includePss: Boolean = true,
+    fallbackPssBytes: Long = 0L
+): MemorySnapshot {
     val runtime = Runtime.getRuntime()
     val heapUsed = runtime.totalMemory() - runtime.freeMemory()
     val output = RamOutputStore.memoryStats()
     return MemorySnapshot(
-        processPssBytes = Debug.getPss().toLong() * 1024L,
+        processPssBytes = if (includePss) Debug.getPss().toLong() * 1024L else fallbackPssBytes,
         javaHeapUsedBytes = heapUsed,
         javaHeapMaxBytes = runtime.maxMemory(),
         outputAllocatedBytes = output.allocatedBytes,
@@ -152,6 +110,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent { MediaConverterScreen(intent) }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (!isChangingConfigurations) {
+            ThumbnailLoader.cancelPrefetch()
+            RootShell.close()
+        }
     }
 }
 
@@ -194,12 +160,16 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
     var outputSessionId by remember { mutableStateOf<String?>(null) }
     var pendingExportPair by remember { mutableStateOf<MediaPair?>(null) }
     var memoryDialogOpen by remember { mutableStateOf(false) }
-    var memorySnapshot by remember { mutableStateOf(sampleMemorySnapshot()) }
+    var memorySnapshot by remember { mutableStateOf(sampleMemorySnapshot(includePss = false)) }
     var pendingLargeConversion by remember { mutableStateOf<PendingConversion?>(null) }
+    var scanGeneration by remember { mutableIntStateOf(0) }
+    val listState = rememberLazyListState()
 
     LaunchedEffect(Unit) {
         while (true) {
-            memorySnapshot = sampleMemorySnapshot()
+            memorySnapshot = withContext(Dispatchers.Default) {
+                sampleMemorySnapshot(includePss = true)
+            }
             delay(1000)
         }
     }
@@ -214,21 +184,24 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
             return
         }
 
+        val existingByKey = pairs.associateBy { it.stableKey }
         scanning = true
         status = if (pairs.isEmpty()) "正在掃描影片…" else "正在更新影片列表…"
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     if (activeMode == SCAN_MODE_ROOT) {
-                        scanPiliPlusWithRoot(context)
+                        scanPiliPlusWithRoot(existingByKey)
                     } else {
-                        scanPiliPlusFolder(context, requireNotNull(activeFolder))
+                        scanPiliPlusFolder(context, requireNotNull(activeFolder), existingByKey)
                     }
                 }
             }
             scanning = false
             result.onSuccess { found ->
+                ThumbnailLoader.cancelPrefetch(clearFailures = true)
                 pairs = found
+                scanGeneration++
                 selected = selected?.let { current ->
                     found.firstOrNull { it.stableKey == current.stableKey }
                 }
@@ -245,6 +218,36 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
 
     LaunchedEffect(Unit) {
         if (incoming.first == null && incoming.second == null) scanSavedSource()
+    }
+
+    LaunchedEffect(scanGeneration, listState) {
+        if (pairs.isEmpty()) {
+            ThumbnailLoader.cancelPrefetch()
+            return@LaunchedEffect
+        }
+        val keyToIndex = pairs.withIndex().associate { it.value.stableKey to it.index }
+        fun visibleMediaRange(): Pair<Int, Int>? {
+            var first = -1
+            var last = -1
+            for (info in listState.layoutInfo.visibleItemsInfo) {
+                if (info.contentType != "media") continue
+                val index = keyToIndex[info.key] ?: continue
+                if (first < 0) first = index
+                last = index
+            }
+            return if (first >= 0) first to last else null
+        }
+
+        val initialRange = visibleMediaRange() ?: (0 to minOf(pairs.lastIndex, 7))
+        ThumbnailLoader.updatePrefetchWindow(context, pairs, initialRange.first, initialRange.second)
+
+        snapshotFlow { visibleMediaRange() }
+            .distinctUntilChanged()
+            .collect { range ->
+                if (range != null) {
+                    ThumbnailLoader.updatePrefetchWindow(context, pairs, range.first, range.second)
+                }
+            }
     }
 
     fun shareOutput() {
@@ -331,10 +334,17 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         scope.launch {
             val prepared = withContext(Dispatchers.IO) {
                 runCatching {
-                    val videoSkip = sourcePair?.videoSkipBytes
-                        ?: sourceVideoUri?.let { detectM4sPrefixSkip(context, it) } ?: 0
-                    val audioSkip = sourcePair?.audioSkipBytes
-                        ?: sourceAudioUri?.let { detectM4sPrefixSkip(context, it) } ?: 0
+                    val (videoSkip, audioSkip) = if (sourcePair?.videoSkipBytes != null && sourcePair.audioSkipBytes != null) {
+                        sourcePair.videoSkipBytes to sourcePair.audioSkipBytes
+                    } else if (sourceVideoPath != null && sourceAudioPath != null) {
+                        detectRootM4sPrefixSkips(sourceVideoPath, sourceAudioPath)
+                    } else {
+                        val vSkip = sourcePair?.videoSkipBytes
+                            ?: sourceVideoUri?.let { detectM4sPrefixSkip(context, it) } ?: 0
+                        val aSkip = sourcePair?.audioSkipBytes
+                            ?: sourceAudioUri?.let { detectM4sPrefixSkip(context, it) } ?: 0
+                        vSkip to aSkip
+                    }
                     val preparedVideo = prepareFfmpegInput(
                         context, sourceVideoPath, sourceVideoUri, videoSkip, "video"
                     )
@@ -476,7 +486,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                         ) {
                             Column(horizontalAlignment = Alignment.Start) {
                                 Text(
-                                    "RAM ${formatBytes(memorySnapshot.processPssBytes)}",
+                                    "RAM ${if (memorySnapshot.processPssBytes > 0L) formatBytes(memorySnapshot.processPssBytes) else "…"}",
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1
                                 )
@@ -527,6 +537,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
             }
         ) { padding ->
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize().padding(padding),
                 contentPadding = PaddingValues(18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -584,6 +595,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             ) {
                                 MediaThumbnail(
                                     pair = pair,
+                                    refreshToken = scanGeneration,
                                     modifier = Modifier
                                         .width(116.dp)
                                         .height(78.dp)
@@ -726,7 +738,15 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             } else {
                                 "影片 RAM 已釋放。"
                             }
-                            memorySnapshot = sampleMemorySnapshot()
+                            memorySnapshot = sampleMemorySnapshot(
+                                includePss = false,
+                                fallbackPssBytes = memorySnapshot.processPssBytes
+                            )
+                            scope.launch {
+                                memorySnapshot = withContext(Dispatchers.Default) {
+                                    sampleMemorySnapshot(includePss = true)
+                                }
+                            }
                         }
                     ) {
                         Text("釋放影片 RAM")
@@ -876,314 +896,57 @@ private fun MemoryMetric(label: String, value: String) {
 }
 
 @Composable
-private fun MediaThumbnail(pair: MediaPair, modifier: Modifier = Modifier) {
+private fun MediaThumbnail(
+    pair: MediaPair,
+    refreshToken: Int,
+    modifier: Modifier = Modifier
+) {
     val context = LocalContext.current
-    val cacheKey = remember(pair.coverBytes, pair.coverUri, pair.coverUrl) {
-        when {
-            pair.coverBytes != null -> "bytes:${System.identityHashCode(pair.coverBytes)}"
-            pair.coverUri != null -> "uri:${pair.coverUri}"
-            else -> "url:${pair.coverUrl.orEmpty()}"
-        }
+    val cacheKey = pair.coverCacheKey
+    val cachedBitmap = remember(cacheKey) {
+        cacheKey?.let { ThumbnailMemoryCache.get(it)?.asImageBitmap() }
     }
-    var bitmap by remember(cacheKey) {
-        mutableStateOf<ImageBitmap?>(null)
+    var bitmap by remember(cacheKey) { mutableStateOf(cachedBitmap) }
+    val wasInitiallyCached = remember(cacheKey) { cachedBitmap != null }
+
+    LaunchedEffect(cacheKey, refreshToken) {
+        if (cacheKey == null || bitmap != null) return@LaunchedEffect
+        ThumbnailMemoryCache.get(cacheKey)?.let {
+            bitmap = it.asImageBitmap()
+            return@LaunchedEffect
+        }
+        val loaded = ThumbnailLoader.loadVisible(context, pair)
+        if (loaded != null) {
+            bitmap = loaded.asImageBitmap()
+        }
     }
 
-    LaunchedEffect(cacheKey) {
-        bitmap = withContext(Dispatchers.IO) {
-            loadCachedThumbnail(context, pair, cacheKey)?.asImageBitmap()
-        }
-    }
+    val imageAlpha by animateFloatAsState(
+        targetValue = if (bitmap != null) 1f else 0f,
+        animationSpec = if (wasInitiallyCached) snap() else tween(durationMillis = 120),
+        label = "thumbnail-fade"
+    )
 
     Box(modifier, contentAlignment = Alignment.Center) {
         val loaded = bitmap
-        if (loaded != null) {
-            Image(
-                bitmap = loaded,
-                contentDescription = "影片縮圖",
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
-            )
-        } else {
+        if (loaded == null || imageAlpha < 1f) {
             Icon(
                 Icons.Default.VideoFile,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-    }
-}
-
-private fun loadCachedThumbnail(context: Context, pair: MediaPair, cacheKey: String): Bitmap? {
-    ThumbnailMemoryCache.get(cacheKey)?.let { return it }
-
-    val bitmap = runCatching {
-        when {
-            pair.coverBytes != null ->
-                decodeSampledBitmap { ByteArrayInputStream(pair.coverBytes) }
-            pair.coverUri != null ->
-                decodeSampledBitmap { context.contentResolver.openInputStream(pair.coverUri) }
-            !pair.coverUrl.isNullOrBlank() -> {
-                val imageBytes = downloadThumbnailToMemory(pair.coverUrl)
-                imageBytes?.let { decodeSampledBitmap { ByteArrayInputStream(it) } }
-            }
-            else -> null
-        }
-    }.getOrNull()
-
-    if (bitmap != null) ThumbnailMemoryCache.put(cacheKey, bitmap)
-    return bitmap
-}
-
-private fun decodeSampledBitmap(openStream: () -> InputStream?): Bitmap? {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    openStream()?.use { BitmapFactory.decodeStream(it, null, bounds) }
-
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-    var sampleSize = 1
-    while (
-        bounds.outWidth / (sampleSize * 2) >= 360 &&
-        bounds.outHeight / (sampleSize * 2) >= 240
-    ) {
-        sampleSize *= 2
-    }
-
-    val options = BitmapFactory.Options().apply {
-        inSampleSize = sampleSize
-        inPreferredConfig = Bitmap.Config.RGB_565
-        inDither = true
-    }
-    return openStream()?.use { BitmapFactory.decodeStream(it, null, options) }
-}
-
-private fun downloadThumbnailToMemory(imageUrl: String): ByteArray? {
-    val connection = URL(imageUrl).openConnection() as? HttpURLConnection ?: return null
-    return try {
-        connection.connectTimeout = 5000
-        connection.readTimeout = 5000
-        connection.instanceFollowRedirects = true
-        connection.connect()
-        if (connection.responseCode !in 200..299) return null
-        connection.inputStream.use { input -> input.readBytes() }
-    } finally {
-        connection.disconnect()
-    }
-}
-
-private fun scanPiliPlusWithRoot(context: Context): List<MediaPair> {
-    val root = PILIPLUS_DOWNLOAD_DIR
-    val identity = runRootCommand("id")
-    check(identity.exitCode == 0 && identity.output.contains("uid=0")) {
-        "沒有取得 Root 權限。請在 Magisk / KernelSU 的授權視窗允許 Media Converter。輸出：${identity.output.take(300)}"
-    }
-
-    val command = """
-        [ -d ${shellQuote(root)} ] || { echo PILIPLUS_DOWNLOAD_DIR_NOT_FOUND; exit 44; }
-        find ${shellQuote(root)} -mindepth 4 -maxdepth 4 -type f \( -name 'video.m4s' -o -name 'audio.m4s' \) -print
-    """.trimIndent()
-    val result = runRootCommand(command)
-    check(result.exitCode == 0) {
-        if (result.output.contains("PILIPLUS_DOWNLOAD_DIR_NOT_FOUND")) {
-            "找不到 PiliPlus 下載目錄：$root"
-        } else {
-            "Root 目錄掃描失敗（exit ${result.exitCode}）：${result.output.take(500)}"
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
+                contentDescription = "影片縮圖",
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = imageAlpha },
+                contentScale = ContentScale.Crop
+            )
         }
     }
-
-    val paths = result.output.lineSequence()
-        .map { it.trim() }
-        .filter { it.endsWith("/video.m4s") || it.endsWith("/audio.m4s") }
-        .toList()
-    val videoDirectoryPaths = paths.mapNotNull { path ->
-        File(path).parentFile?.parentFile?.parentFile?.absolutePath
-    }.distinct()
-    val createdAtByDirectory = readRootDirectoryCreationTimes(videoDirectoryPaths)
-    val thumbnailCache = mutableMapOf<String, ByteArray?>()
-
-    return paths.groupBy { File(it).parent }.mapNotNull { (directory, members) ->
-        val video = members.firstOrNull { it.endsWith("/video.m4s") } ?: return@mapNotNull null
-        val audio = members.firstOrNull { it.endsWith("/audio.m4s") } ?: return@mapNotNull null
-        val qualityDir = File(directory)
-        val cidDir = qualityDir.parentFile ?: return@mapNotNull null
-        val videoId = cidDir.parentFile?.name.orEmpty()
-        val cid = cidDir.name.removePrefix("c_")
-        val quality = qualityDir.name
-
-        val presentation = parseMediaPresentation(
-            entryJson = readRootTextFileOrNull(File(cidDir, "entry.json").absolutePath),
-            indexJson = readRootTextFileOrNull(File(qualityDir, "index.json").absolutePath),
-            fallbackTitle = videoId,
-            quality = quality,
-        )
-
-        val coverKey = cidDir.absolutePath
-        val coverBytes = if (thumbnailCache.containsKey(coverKey)) {
-            thumbnailCache[coverKey]
-        } else {
-            val loaded = readRootBinaryFileOrNull(File(cidDir, "cover.jpg").absolutePath)
-            thumbnailCache[coverKey] = loaded
-            loaded
-        }
-
-        val stats = readRootMediaStats(video, audio)
-        val detail = appendFileSize(presentation.detail, stats.totalBytes)
-        MediaPair(
-            title = presentation.title,
-            detail = detail,
-            videoPath = video,
-            audioPath = audio,
-            coverBytes = coverBytes,
-            coverUrl = presentation.coverUrl,
-            sourceSizeBytes = stats.totalBytes,
-            videoSkipBytes = stats.videoSkipBytes,
-            audioSkipBytes = stats.audioSkipBytes,
-            createdAtMillis = cidDir.parentFile?.absolutePath
-                ?.let { createdAtByDirectory[it] } ?: 0L
-        )
-    }.let(::sortMediaPairsNewestFirst)
-}
-
-private fun scanPiliPlusFolder(context: Context, treeUri: Uri): List<MediaPair> {
-    val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
-    val found = mutableListOf<MediaPair>()
-    root.listFiles()
-        .filter { it.isDirectory && it.name.orEmpty().matches(Regex("\\d{10,20}")) }
-        .forEach { videoDir ->
-            videoDir.listFiles()
-                .filter { it.isDirectory && it.name.orEmpty().startsWith("c_") }
-                .forEach { cidDir ->
-                    val entryFile = cidDir.findFile("entry.json")
-                    val coverFile = cidDir.findFile("cover.jpg")
-                    val entryJson = entryFile?.let { readDocumentText(context, it) }
-                    cidDir.listFiles()
-                        .filter { it.isDirectory && it.name.orEmpty().matches(Regex("\\d+")) }
-                        .forEach { qualityDir ->
-                            val video = qualityDir.findFile("video.m4s")
-                            val audio = qualityDir.findFile("audio.m4s")
-                            if (video != null && audio != null && video.isFile && audio.isFile) {
-                                val indexJson = qualityDir.findFile("index.json")
-                                    ?.let { readDocumentText(context, it) }
-                                val presentation = parseMediaPresentation(
-                                    entryJson = entryJson,
-                                    indexJson = indexJson,
-                                    fallbackTitle = videoDir.name.orEmpty(),
-                                    quality = qualityDir.name.orEmpty(),
-                                )
-                                val sourceBytes = (video.length().coerceAtLeast(0L) +
-                                    audio.length().coerceAtLeast(0L))
-                                found += MediaPair(
-                                    title = presentation.title,
-                                    detail = appendFileSize(presentation.detail, sourceBytes),
-                                    videoUri = video.uri,
-                                    audioUri = audio.uri,
-                                    coverUri = coverFile?.uri,
-                                    coverUrl = presentation.coverUrl,
-                                    sourceSizeBytes = sourceBytes,
-                                    videoSkipBytes = detectM4sPrefixSkip(context, video.uri),
-                                    audioSkipBytes = detectM4sPrefixSkip(context, audio.uri),
-                                    createdAtMillis = videoDir.lastModified().takeIf { it > 0L }
-                                        ?: maxOf(video.lastModified(), audio.lastModified()).coerceAtLeast(0L)
-                                )
-                            }
-                        }
-                }
-        }
-    return sortMediaPairsNewestFirst(found)
-}
-
-private fun sortMediaPairsNewestFirst(items: List<MediaPair>): List<MediaPair> =
-    items.sortedWith(
-        compareByDescending<MediaPair> { it.createdAtMillis }
-            .thenBy { it.title.lowercase(Locale.ROOT) }
-            .thenBy { it.detail }
-    )
-
-/**
- * Read each video folder's filesystem birth time in one Root shell call.
- * Filesystems that do not expose a birth time fall back to directory mtime.
- */
-private fun readRootDirectoryCreationTimes(paths: List<String>): Map<String, Long> {
-    if (paths.isEmpty()) return emptyMap()
-    val command = buildString {
-        append("for dir in ")
-        append(paths.joinToString(" ") { shellQuote(it) })
-        append("; do ")
-        append("printf '%s|' \"\$dir\"; ")
-        append("stat -c '%W|%Y' \"\$dir\" 2>/dev/null || printf '0|0'; ")
-        append("printf '\\n'; ")
-        append("done")
-    }
-    val result = runRootCommand(command)
-    if (result.exitCode != 0 && result.output.isBlank()) return emptyMap()
-
-    return result.output.lineSequence().mapNotNull { line ->
-        val fields = line.split('|')
-        if (fields.size < 3) return@mapNotNull null
-        val path = fields[0]
-        val birthSeconds = fields[1].toLongOrNull() ?: 0L
-        val modifiedSeconds = fields[2].toLongOrNull() ?: 0L
-        val chosenSeconds = birthSeconds.takeIf { it > 0L } ?: modifiedSeconds
-        path.takeIf { it.isNotBlank() }?.let {
-            it to chosenSeconds.coerceAtLeast(0L).coerceAtMost(Long.MAX_VALUE / 1000L) * 1000L
-        }
-    }.toMap()
-}
-
-private fun readRootTextFileOrNull(path: String): String? {
-    val result = runRootCommand("cat -- ${shellQuote(path)}")
-    return result.output.takeIf { result.exitCode == 0 && it.isNotBlank() }
-}
-
-private fun readDocumentText(context: Context, document: DocumentFile): String? =
-    runCatching {
-        context.contentResolver.openInputStream(document.uri)
-            ?.bufferedReader()
-            ?.use { it.readText() }
-    }.getOrNull()
-
-private fun parseMediaPresentation(
-    entryJson: String?,
-    indexJson: String?,
-    fallbackTitle: String,
-    quality: String
-): MediaPresentation {
-    val entry = entryJson?.let { runCatching { JSONObject(it) }.getOrNull() }
-    val index = indexJson?.let { runCatching { JSONObject(it) }.getOrNull() }
-    val page = entry?.optJSONObject("page_data")
-    val title = listOf(
-        entry?.optString("title"),
-        page?.optString("part"),
-        entry?.optString("download_subtitle")
-    ).firstOrNull { !it.isNullOrBlank() && !it.equals("null", ignoreCase = true) }
-        ?: fallbackTitle
-
-    val qualityLabel = entry?.optString("quality_pithy_description")
-        ?.takeIf { !it.isNullOrBlank() && !it.equals("null", ignoreCase = true) }
-        ?: "畫質 ID $quality"
-    val videoInfo = index?.optJSONArray("video")?.optJSONObject(0)
-    val width = videoInfo?.optInt("width", 0) ?: 0
-    val height = videoInfo?.optInt("height", 0) ?: 0
-    val duration = index?.optInt("duration", 0)?.takeIf { it > 0 }
-        ?: entry?.optInt("total_time_milli", 0)?.div(1000)?.takeIf { it > 0 }
-
-    val details = buildList {
-        add(qualityLabel)
-        if (width > 0 && height > 0) add("${width}×$height")
-        if (duration != null) add(formatDuration(duration))
-    }.joinToString(" · ")
-
-    val coverUrl = entry?.optString("cover")
-        ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-
-    return MediaPresentation(title = title, detail = details, coverUrl = coverUrl)
-}
-
-private fun formatDuration(totalSeconds: Int): String {
-    val minutes = totalSeconds / 60
-    val seconds = totalSeconds % 60
-    return if (minutes > 0) String.format(Locale.US, "%d:%02d", minutes, seconds)
-    else String.format(Locale.US, "0:%02d", seconds)
 }
 
 private fun classifyIncomingUris(context: Context, intent: Intent?): Pair<Uri?, Uri?> {
@@ -1247,65 +1010,6 @@ private fun queryUriSize(context: Context, uri: Uri): Long {
         } ?: -1L
     }.getOrDefault(-1L)
     return size.takeIf { it >= 0L } ?: 0L
-}
-
-private fun appendFileSize(detail: String, bytes: Long): String =
-    if (bytes > 0L) "$detail · ${formatBytes(bytes)}" else detail
-
-private fun detectM4sPrefixSkip(context: Context, uri: Uri): Int {
-    val prefix = runCatching {
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            val data = ByteArray(17)
-            var offset = 0
-            while (offset < data.size) {
-                val count = input.read(data, offset, data.size - offset)
-                if (count <= 0) break
-                offset += count
-            }
-            data.copyOf(offset)
-        }
-    }.getOrNull() ?: return 0
-    return detectM4sPrefixSkip(prefix)
-}
-
-private fun detectM4sPrefixSkip(bytes: ByteArray): Int {
-    if (bytes.size < 17) return 0
-    val boxTypes = setOf("ftyp", "styp", "moof", "sidx", "free")
-    val normalType = String(bytes, 4, 4, Charsets.US_ASCII)
-    val shiftedType = String(bytes, 13, 4, Charsets.US_ASCII)
-    return if (normalType !in boxTypes && shiftedType in boxTypes) 9 else 0
-}
-
-private data class RootMediaStats(
-    val totalBytes: Long,
-    val videoSkipBytes: Int,
-    val audioSkipBytes: Int
-)
-
-private fun readRootMediaStats(videoPath: String, audioPath: String): RootMediaStats {
-    val command =
-        "for f in ${shellQuote(videoPath)} ${shellQuote(audioPath)}; do " +
-            "size=\$(stat -c %s -- \"\$f\" 2>/dev/null || echo 0); " +
-            "prefix=\$(head -c 17 -- \"\$f\" 2>/dev/null | base64 | tr -d '\\n'); " +
-            "printf '%s|%s\\n' \"\$size\" \"\$prefix\"; done"
-    val lines = runRootCommand(command).output.lineSequence().map { it.trim() }.toList()
-    fun parse(index: Int): Pair<Long, Int> {
-        val fields = lines.getOrNull(index)?.split("|", limit = 2) ?: return 0L to 0
-        val size = fields.getOrNull(0)?.toLongOrNull() ?: 0L
-        val bytes = fields.getOrNull(1)?.let {
-            runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull()
-        } ?: byteArrayOf()
-        return size to detectM4sPrefixSkip(bytes)
-    }
-    val video = parse(0)
-    val audio = parse(1)
-    return RootMediaStats(video.first + audio.first, video.second, audio.second)
-}
-
-private fun readRootBinaryFileOrNull(path: String): ByteArray? {
-    val result = runRootCommand("base64 < ${shellQuote(path)} | tr -d '\\n'")
-    if (result.exitCode != 0 || result.output.isBlank()) return null
-    return runCatching { Base64.decode(result.output, Base64.DEFAULT) }.getOrNull()
 }
 
 /**
@@ -1408,22 +1112,4 @@ private fun safeFileName(value: String): String {
         .trim()
         .take(80)
     return cleaned.ifBlank { "converted_video" }
-}
-
-private fun runRootCommand(command: String): RootCommandResult {
-    val process = ProcessBuilder("su", "-c", command)
-        .redirectErrorStream(true)
-        .start()
-    val output = process.inputStream.bufferedReader().use { it.readText() }
-    val exitCode = process.waitFor()
-    return RootCommandResult(exitCode, output)
-}
-
-private fun shellQuote(value: String): String =
-    "'" + value.replace("'", "'\\''") + "'"
-
-private fun formatBytes(bytes: Long): String = if (bytes >= 1024L * 1024L) {
-    String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
-} else {
-    String.format(Locale.US, "%.0f KB", bytes / 1024.0)
 }
