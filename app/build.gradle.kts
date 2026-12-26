@@ -3,7 +3,24 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
-val stableDebugKeystore = file("debug.keystore")
+// Shared release key (same keystore as VoltChime). Locally the values come from the user-level
+// Gradle properties in GRADLE_USER_HOME/gradle.properties; in CI they come from repository
+// secrets passed as environment variables. Never put the keystore or passwords in this repo.
+val releaseKeystorePath: String? =
+    providers.gradleProperty("VOLTCHIME_KEYSTORE_PATH").orNull
+        ?: providers.environmentVariable("VOLTCHIME_KEYSTORE_PATH").orNull
+val releaseStorePassword: String? =
+    providers.gradleProperty("VOLTCHIME_STORE_PASSWORD").orNull
+        ?: providers.environmentVariable("VOLTCHIME_STORE_PASSWORD").orNull
+val releaseKeyPassword: String? =
+    providers.gradleProperty("VOLTCHIME_KEY_PASSWORD").orNull
+        ?: providers.environmentVariable("VOLTCHIME_KEY_PASSWORD").orNull
+        ?: releaseStorePassword
+val releaseKeyAlias: String =
+    providers.gradleProperty("VOLTCHIME_KEY_ALIAS").orNull
+        ?: providers.environmentVariable("VOLTCHIME_KEY_ALIAS").orNull
+        ?: "upload"
+val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() && !releaseStorePassword.isNullOrBlank()
 
 // CI injects the GitHub Actions run number so the APK version always matches its build.
 val configuredVersionCode = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull() ?: 1
@@ -21,22 +38,20 @@ android {
         versionName = configuredVersionName
     }
     signingConfigs {
-        if (stableDebugKeystore.exists()) {
-            create("stableDebug") {
-                storeFile = stableDebugKeystore
-                storePassword = "android"
-                keyAlias = "androiddebugkey"
-                keyPassword = "android"
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
     buildTypes {
-        getByName("debug") {
-            if (stableDebugKeystore.exists()) {
-                signingConfig = signingConfigs.getByName("stableDebug")
-            }
+        release {
+            isMinifyEnabled = false
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
         }
-        release { isMinifyEnabled = false }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

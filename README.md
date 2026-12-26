@@ -59,15 +59,23 @@ The feed parses `entry.json` and `index.json` in memory. Thumbnails are decoded 
 - **Release video RAM** invalidates retained Share output sessions for new opens. A file descriptor already opened by a receiving app can finish reading; its buffer is actually reclaimed after the last open descriptor closes. A receiver that has not opened the URI yet will no longer be able to read it after manual release.
 - All RAM sessions disappear if Android kills the app process. The dashboard is diagnostic, not a way to pin the app in memory.
 
+## Signing
+
+Release APKs are signed with the same key as VoltChime (keystore alias `upload`).
+
+- Locally, the keystore path and passwords are read from the user-level `GRADLE_USER_HOME/gradle.properties`: `VOLTCHIME_KEYSTORE_PATH`, `VOLTCHIME_STORE_PASSWORD`, `VOLTCHIME_KEY_PASSWORD` (optional `VOLTCHIME_KEY_ALIAS`, default `upload`). Debug builds use the standard Android debug key.
+- In CI, `.github/workflows/android.yml` reads the same values from repository Actions secrets: `VOLTCHIME_KEYSTORE_BASE64` (base64 of `voltchime-release.jks`), `VOLTCHIME_STORE_PASSWORD`, `VOLTCHIME_KEY_PASSWORD`, builds a signed release APK, and publishes it. Keystore and passwords are never committed.
+
 ## Build
 
 Requires JDK 17 and Android SDK 36.
 
 ```bash
 gradle assembleDebug
+gradle assembleRelease
 ```
 
-The debug APK is produced at `app/build/outputs/apk/debug/app-debug.apk`.
+The debug APK is produced at `app/build/outputs/apk/debug/app-debug.apk` and the signed release APK at `app/build/outputs/apk/release/app-release.apk`.
 
 ## FFmpeg
 

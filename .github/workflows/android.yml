@@ -33,13 +33,30 @@ jobs:
         with:
           gradle-version: '8.14.3'
 
-      - name: Restore stable debug signing key
+      - name: Decode signing keystore
+        env:
+          VOLTCHIME_KEYSTORE_BASE64: ${{ secrets.VOLTCHIME_KEYSTORE_BASE64 }}
         run: |
-          base64 --decode app/debug.keystore.b64 > app/debug.keystore
-          chmod 600 app/debug.keystore
+          if [ -z "$VOLTCHIME_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing secret VOLTCHIME_KEYSTORE_BASE64"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/signing"
+          printf '%s' "$VOLTCHIME_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/signing/voltchime-release.jks"
+          chmod 600 "$RUNNER_TEMP/signing/voltchime-release.jks"
+          echo "VOLTCHIME_KEYSTORE_PATH=$RUNNER_TEMP/signing/voltchime-release.jks" >> "$GITHUB_ENV"
 
-      - name: Build debug APK
-        run: gradle assembleDebug -PappVersionCode=${{ github.run_number }} -PappVersionName=1.0.${{ github.run_number }}
+      - name: Build release APK
+        env:
+          VOLTCHIME_STORE_PASSWORD: ${{ secrets.VOLTCHIME_STORE_PASSWORD }}
+          VOLTCHIME_KEY_PASSWORD: ${{ secrets.VOLTCHIME_KEY_PASSWORD }}
+          VOLTCHIME_KEY_ALIAS: upload
+        run: |
+          if [ -z "$VOLTCHIME_STORE_PASSWORD" ] || [ -z "$VOLTCHIME_KEY_PASSWORD" ]; then
+            echo "::error::Missing signing password secrets"
+            exit 1
+          fi
+          gradle assembleRelease -PappVersionCode=${{ github.run_number }} -PappVersionName=1.0.${{ github.run_number }}
 
       - name: Publish versioned release
         id: publish
@@ -53,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          APK="app/build/outputs/apk/debug/app-debug.apk"
+          APK="app/build/outputs/apk/release/app-release.apk"
           if [[ ! -f "$APK" ]]; then
             echo "::error::Expected APK was not produced: $APK"
             exit 1
@@ -71,7 +88,7 @@ jobs:
           Built from commit ${SHORT_SHA}.
           GitHub Actions build #${GITHUB_RUN_NUMBER}.
 
-          This is an automatically versioned debug build."
+          This is an automatically versioned release build."
           else
             BRANCH_SLUG="$(printf '%s' "$BRANCH_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-40)"
             BRANCH_SLUG="${BRANCH_SLUG:-branch}"
@@ -84,7 +101,7 @@ jobs:
           Built from commit ${SHORT_SHA}.
           GitHub Actions build #${GITHUB_RUN_NUMBER}.
 
-          This is an automatically versioned debug prerelease build."
+          This is an automatically versioned prerelease build."
           fi
 
           ASSET_NAME="Media-Converter-${TAG}.apk"
