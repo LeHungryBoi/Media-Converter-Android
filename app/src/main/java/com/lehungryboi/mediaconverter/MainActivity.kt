@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -183,7 +184,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         val activeMode = scanMode
         val activeFolder = scanFolderUri
         if (activeMode == SCAN_MODE_FOLDER && activeFolder == null) {
-            status = "請先到設定選擇 PiliPlus 下載資料夾。"
+            status = "請先到設定選擇 PiliPlus / PiliNara 下載資料夾。"
             settingsOpen = true
             return
         }
@@ -210,7 +211,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                     found.firstOrNull { it.stableKey == current.stableKey }
                 }
                 status = if (found.isEmpty()) {
-                    "沒有找到可合併的影片。確認 PiliPlus 下載目錄裡有完整的音訊與影片檔案。"
+                    "沒有找到可合併的影片。確認 PiliPlus / PiliNara 下載目錄裡有完整的影片檔案。"
                 } else {
                     ""
                 }
@@ -632,12 +633,27 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                     Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
-                                    Text(
-                                        pair.title,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            pair.title,
+                                            modifier = Modifier.weight(1f),
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (pair.isDuplicate) {
+                                            Icon(
+                                                imageVector = Icons.Filled.ContentCopy,
+                                                contentDescription = "重複下載",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
                                     Text(
                                         pair.detail,
                                         style = MaterialTheme.typography.bodySmall,
@@ -808,7 +824,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                             Column {
                                 Text("Root 直接存取", fontWeight = FontWeight.Medium)
                                 Text(
-                                    "自動掃描 PiliPlus 預設下載路徑",
+                                    "自動掃描 PiliPlus / PiliNara 預設下載路徑",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -847,7 +863,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
                                 Icon(Icons.Default.FolderOpen, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    if (scanFolderUri == null) "選擇 PiliPlus 下載資料夾"
+                                    if (scanFolderUri == null) "選擇 PiliPlus / PiliNara 下載資料夾"
                                     else "更換已授權的資料夾"
                                 )
                             }

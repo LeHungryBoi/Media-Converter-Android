@@ -22,8 +22,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 
-internal const val PILIPLUS_DOWNLOAD_DIR =
-    "/storage/emulated/0/Android/data/com.example.piliplus/files/download"
+internal val PILIPLUS_DOWNLOAD_DIRS = listOf(
+    "/storage/emulated/0/Android/data/com.example.piliplus/files/download",
+    "/storage/emulated/0/Android/data/com.example.pilinara/files/download"
+)
 
 private const val MAX_JSON_BYTES = 2 * 1024 * 1024
 private const val MAX_COVER_BYTES = 20 * 1024 * 1024
@@ -57,7 +59,8 @@ internal data class MediaPair(
     val sourceSizeBytes: Long = 0L,
     val videoSkipBytes: Int? = null,
     val audioSkipBytes: Int? = null,
-    val createdAtMillis: Long = 0L
+    val createdAtMillis: Long = 0L,
+    val isDuplicate: Boolean = false
 ) {
     val stableKey: String
         get() = videoPath ?: videoUri?.toString() ?: "$title|$detail"
@@ -560,22 +563,33 @@ private data class RootCandidate(
     val hasEntry: Boolean,
     val hasIndex: Boolean,
     val totalBytes: Long,
-    val createdAtMillis: Long
+    val createdAtMillis: Long,
+    val relativeKey: String,
+    val isDuplicate: Boolean = false
 )
+
+private fun relativeDownloadKey(qualityDirPath: String): String {
+    for (root in PILIPLUS_DOWNLOAD_DIRS) {
+        if (qualityDirPath.startsWith("$root/")) return qualityDirPath.substring(root.length + 1)
+    }
+    return qualityDirPath
+}
 
 /**
  * Two-stage Root scanner:
- * 1. Single shell call enumerates valid video/audio pairs and batches `stat` metadata (no covers, no M4S headers).
+ * 1. Single shell call enumerates valid video pairs from every supported download root and batches `stat` metadata (no covers, no M4S headers).
  * 2. Only new or modified entries fetch `entry.json` and `index.json` in raw-binary batches, reusing unchanged items from memory.
+ * When the same relative download exists under multiple roots (e.g. PiliPlus and PiliNara), only one entry is kept and marked as duplicate.
  */
 internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<MediaPair> {
-    val rootQuoted = shellQuote(PILIPLUS_DOWNLOAD_DIR)
+    val rootsQuoted = PILIPLUS_DOWNLOAD_DIRS.joinToString(" ") { shellQuote(it) }
     val stage1Script = """
-        __mc_root=$rootQuoted
-        if [ ! -d "${'$'}__mc_root" ]; then
-          printf 'ERR_NO_DIR\n'
-        else
+        for __mc_root in $rootsQuoted; do
           set --
+          if [ ! -d "${'$'}__mc_root" ]; then
+            continue
+          fi
+          printf 'ROOT|%s\n' "${'$'}__mc_root"
           for __mc_v in "${'$'}__mc_root"/*/*/*/video.m4s; do
             [ -f "${'$'}__mc_v" ] || continue
             __mc_q="${'$'}{__mc_v%/*}"
@@ -593,18 +607,20 @@ internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<M
             fi
           done
           [ "${'$'}#" -gt 0 ] && stat -c 'S|%s|%W|%Y|%n' -- "${'$'}@" 2>/dev/null
-        fi
+        done
     """.trimIndent()
 
     val output = RootShell.runText(stage1Script, RootShell.TIMEOUT_SCAN_MS)
     val qualityDirs = ArrayList<String>()
     val statsByPath = HashMap<String, RootFileStat>()
-    var dirMissing = false
+    var rootCount = 0
 
     output.lineSequence().forEach { line ->
         when {
-            line == "ERR_NO_DIR" -> dirMissing = true
-            line.startsWith("Q|") -> qualityDirs.add(line.substring(2))
+            line.startsWith("ROOT|") -> rootCount++
+            line.startsWith("Q|") -> {
+                qualityDirs.add(line.substring(2))
+            }
             line.startsWith("S|") -> {
                 val fields = line.split('|', limit = 5)
                 if (fields.size == 5) {
@@ -617,8 +633,8 @@ internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<M
         }
     }
 
-    if (dirMissing) {
-        error("找不到 PiliPlus 下載目錄：$PILIPLUS_DOWNLOAD_DIR")
+    if (rootCount == 0) {
+        error("找不到 PiliPlus / PiliNara 下載目錄：${PILIPLUS_DOWNLOAD_DIRS.joinToString("、")}")
     }
     if (qualityDirs.isEmpty()) return emptyList()
 
@@ -665,14 +681,27 @@ internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<M
             hasEntry = entryStat != null && entryStat.size > 0L,
             hasIndex = indexStat != null && indexStat.size > 0L,
             totalBytes = totalBytes,
-            createdAtMillis = createdAtMillis
+            createdAtMillis = createdAtMillis,
+            relativeKey = relativeDownloadKey(qPath)
         )
         candidates.add(candidate)
+    }
 
-        val existing = existingByKey[videoPath]
-        if (existing == null || existing.metadataFingerprint != metadataFp) {
-            if (candidate.hasEntry) jsonPathsToRead.add(entryPath)
-            if (candidate.hasIndex) jsonPathsToRead.add(indexPath)
+    val groupedByRelativeKey = LinkedHashMap<String, MutableList<RootCandidate>>()
+    for (candidate in candidates) {
+        groupedByRelativeKey.getOrPut(candidate.relativeKey) { ArrayList() }.add(candidate)
+    }
+    val chosenCandidates = ArrayList<RootCandidate>(groupedByRelativeKey.size)
+    for (group in groupedByRelativeKey.values) {
+        val chosen = group.firstOrNull { it.audioPath != null } ?: group.first()
+        chosenCandidates.add(if (group.size > 1) chosen.copy(isDuplicate = true) else chosen)
+    }
+
+    for (candidate in chosenCandidates) {
+        val existing = existingByKey[candidate.videoPath]
+        if (existing == null || existing.metadataFingerprint != candidate.metadataFingerprint) {
+            if (candidate.hasEntry) jsonPathsToRead.add(candidate.entryPath)
+            if (candidate.hasIndex) jsonPathsToRead.add(candidate.indexPath)
         }
     }
 
@@ -688,14 +717,17 @@ internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<M
         }
     }
 
-    val results = ArrayList<MediaPair>(candidates.size)
-    for (candidate in candidates) {
+    val results = ArrayList<MediaPair>(chosenCandidates.size)
+    for (candidate in chosenCandidates) {
         val existing = existingByKey[candidate.videoPath]
         if (existing != null && existing.metadataFingerprint == candidate.metadataFingerprint) {
             val sameMedia = existing.mediaFingerprint == candidate.mediaFingerprint
             val sameCover = existing.coverPath == candidate.coverPath &&
                 existing.coverFingerprint == candidate.coverFingerprint
-            if (sameMedia && sameCover && existing.createdAtMillis == candidate.createdAtMillis) {
+            if (sameMedia && sameCover &&
+                existing.createdAtMillis == candidate.createdAtMillis &&
+                existing.isDuplicate == candidate.isDuplicate
+            ) {
                 results.add(existing)
             } else {
                 results.add(
@@ -708,7 +740,8 @@ internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<M
                         sourceSizeBytes = candidate.totalBytes,
                         videoSkipBytes = if (sameMedia) existing.videoSkipBytes else null,
                         audioSkipBytes = if (sameMedia) existing.audioSkipBytes else null,
-                        createdAtMillis = candidate.createdAtMillis
+                        createdAtMillis = candidate.createdAtMillis,
+                        isDuplicate = candidate.isDuplicate
                     )
                 )
             }
@@ -736,7 +769,8 @@ internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<M
                 sourceSizeBytes = candidate.totalBytes,
                 videoSkipBytes = null,
                 audioSkipBytes = null,
-                createdAtMillis = candidate.createdAtMillis
+                createdAtMillis = candidate.createdAtMillis,
+                isDuplicate = candidate.isDuplicate
             )
         )
     }

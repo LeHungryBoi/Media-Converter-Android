@@ -18,18 +18,22 @@ A small Android app for combining PiliPlus DASH audio/video streams into a share
 ## Main workflow
 
 1. Launch the app. It automatically scans using the saved scan method.
-2. Browse the video feed, ordered newest first by the video folder's creation timestamp when available. When the filesystem does not expose creation time, Root mode falls back to folder modification time; SAF mode uses the folder modification time and then the media-file timestamps if needed, with parsed titles, cover thumbnails, quality, resolution, and duration.
+2. Browse the video feed, ordered newest first by the video folder's creation timestamp when available. When the filesystem does not expose creation time, Root mode falls back to folder modification time; SAF mode uses the folder modification time and then the media-file timestamps if needed, with parsed titles, cover thumbnails, quality, resolution, and duration. A download present in both PiliPlus and PiliNara is listed once and marked with a small duplicate icon.
 3. Select a video. Both **匯出** and **分享** are immediately available in the top bar.
 4. Tap **分享** to merge into RAM and open Android's share sheet, or tap **匯出** to choose a destination and merge directly into that file.
 
 The top bar keeps Settings on the far left, the tappable RAM dashboard beside it, a text-only **匯出** action, refresh, and the prominent **分享** button on the far right. Use refresh to rescan. The scan method is configured once in **Settings**:
 
-- **Root**: directly reads the default PiliPlus download path. This is the default mode.
-- **Android folder access**: select the PiliPlus download folder once through Android's folder picker. The persisted folder permission is reused on future launches.
+- **Root**: directly reads the default PiliPlus and PiliNara download paths. This is the default mode.
+- **Android folder access**: select the PiliPlus or PiliNara download folder once through Android's folder picker. The persisted folder permission is reused on future launches.
 
-The default root path is:
+The default root paths are:
 
 `/storage/emulated/0/Android/data/com.example.piliplus/files/download/`
+
+`/storage/emulated/0/Android/data/com.example.pilinara/files/download/`
+
+Both apps use the same download layout. If the same relative download exists under both roots, only one copy is listed and marked with a duplicate icon.
 
 Expected layout:
 
@@ -83,6 +87,6 @@ Uses `dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.9`, a community-maintained FF
 
 ## Current limitations
 
-- The Root scanner currently targets the fixed PiliPlus package path above.
+- The Root scanner targets the fixed PiliPlus and PiliNara package paths above.
 - Batch conversion, conversion cancellation, and a conversion history UI are not implemented yet.
 - Some M4S variants have a 9-byte private prefix. When detected, the stream skips those bytes without creating a normalized copy.
