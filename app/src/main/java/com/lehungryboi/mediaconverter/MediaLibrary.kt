@@ -550,7 +550,7 @@ private data class RootCandidate(
     val cidDir: File,
     val videoDir: File,
     val videoPath: String,
-    val audioPath: String,
+    val audioPath: String?,
     val entryPath: String,
     val indexPath: String,
     val coverPath: String?,
@@ -580,7 +580,6 @@ internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<M
             [ -f "${'$'}__mc_v" ] || continue
             __mc_q="${'$'}{__mc_v%/*}"
             __mc_a="${'$'}__mc_q/audio.m4s"
-            [ -f "${'$'}__mc_a" ] || continue
             __mc_c="${'$'}{__mc_q%/*}"
             __mc_d="${'$'}{__mc_c%/*}"
             printf 'Q|%s\n' "${'$'}__mc_q"
@@ -644,8 +643,10 @@ internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<M
         val coverStat = statsByPath[rawCoverPath]?.takeIf { it.size > 0L }
 
         val metadataFp = "${entryStat?.fingerprint() ?: "none"}|${indexStat?.fingerprint() ?: "none"}"
-        val mediaFp = "${videoStat?.fingerprint() ?: "0:0"}|${audioStat?.fingerprint() ?: "0:0"}"
-        val totalBytes = (videoStat?.size ?: 0L) + (audioStat?.size ?: 0L)
+        val audioBytes = audioStat?.size?.takeIf { it > 0L } ?: 0L
+        val audioFp = if (audioBytes > 0L) audioStat?.fingerprint() ?: "0:0" else "0:0"
+        val mediaFp = "${videoStat?.fingerprint() ?: "0:0"}|$audioFp"
+        val totalBytes = (videoStat?.size ?: 0L) + audioBytes
         val chosenSeconds = dirStat?.let { it.birthSeconds.takeIf { b -> b > 0L } ?: it.mtimeSeconds } ?: 0L
         val createdAtMillis = chosenSeconds.coerceIn(0L, Long.MAX_VALUE / 1000L) * 1000L
 
@@ -654,7 +655,7 @@ internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<M
             cidDir = cidDir,
             videoDir = videoDir,
             videoPath = videoPath,
-            audioPath = audioPath,
+            audioPath = if (audioBytes > 0L) audioPath else null,
             entryPath = entryPath,
             indexPath = indexPath,
             coverPath = if (coverStat != null) rawCoverPath else null,
@@ -700,6 +701,7 @@ internal fun scanPiliPlusWithRoot(existingByKey: Map<String, MediaPair>): List<M
                 results.add(
                     existing.copy(
                         detail = appendFileSize(existing.baseDetail, candidate.totalBytes),
+                        audioPath = candidate.audioPath,
                         coverPath = candidate.coverPath,
                         coverFingerprint = candidate.coverFingerprint,
                         mediaFingerprint = candidate.mediaFingerprint,
@@ -822,16 +824,19 @@ internal fun scanPiliPlusFolder(
                 if (!qualityDir.isDirectory || !QUALITY_DIR_REGEX.matches(qualityDir.name)) continue
                 val qChildren = querySafChildren(context, treeUri, qualityDir.documentId)
                 val videoChild = qChildren.firstOrNull { !it.isDirectory && it.name == "video.m4s" } ?: continue
-                val audioChild = qChildren.firstOrNull { !it.isDirectory && it.name == "audio.m4s" } ?: continue
+                val audioChild = qChildren.firstOrNull { !it.isDirectory && it.name == "audio.m4s" }
+                    ?.takeIf { it.size > 0L }
                 val indexChild = qChildren.firstOrNull { !it.isDirectory && it.name == "index.json" }
 
                 val videoUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, videoChild.documentId)
-                val audioUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, audioChild.documentId)
+                val audioUri = audioChild?.let {
+                    DocumentsContract.buildDocumentUriUsingTree(treeUri, it.documentId)
+                }
                 val metadataFp = "${entryChild?.fingerprint() ?: "none"}|${indexChild?.fingerprint() ?: "none"}"
-                val mediaFp = "${videoChild.fingerprint()}|${audioChild.fingerprint()}"
-                val sourceBytes = videoChild.size + audioChild.size
+                val mediaFp = "${videoChild.fingerprint()}|${audioChild?.fingerprint() ?: "none"}"
+                val sourceBytes = videoChild.size + (audioChild?.size ?: 0L)
                 val createdAtMillis = videoDir.lastModified.takeIf { it > 0L }
-                    ?: maxOf(videoChild.lastModified, audioChild.lastModified).coerceAtLeast(0L)
+                    ?: maxOf(videoChild.lastModified, audioChild?.lastModified ?: 0L).coerceAtLeast(0L)
 
                 val existing = existingByKey[videoUri.toString()]
                 if (existing != null && existing.metadataFingerprint == metadataFp) {
@@ -843,6 +848,7 @@ internal fun scanPiliPlusFolder(
                         found.add(
                             existing.copy(
                                 detail = appendFileSize(existing.baseDetail, sourceBytes),
+                                audioUri = audioUri,
                                 coverUri = coverUri,
                                 coverFingerprint = coverFp,
                                 mediaFingerprint = mediaFp,
@@ -902,14 +908,18 @@ private fun readUriText(context: Context, uri: Uri): String? =
             ?.use { it.readText() }
     }.getOrNull()
 
-internal fun detectRootM4sPrefixSkips(videoPath: String, audioPath: String): Pair<Int, Int> {
+internal fun detectRootM4sPrefixSkips(videoPath: String, audioPath: String?): Pair<Int, Int?> {
+    val paths = buildList {
+        add(videoPath)
+        if (audioPath != null) add(audioPath)
+    }
     val headers = RootShell.readFileHeads(
-        paths = listOf(videoPath, audioPath),
+        paths = paths,
         byteCount = M4S_HEADER_PROBE_BYTES,
         timeoutMs = RootShell.TIMEOUT_QUICK_MS
     )
     val videoSkip = headers.getOrNull(0)?.let(::detectM4sPrefixSkip) ?: 0
-    val audioSkip = headers.getOrNull(1)?.let(::detectM4sPrefixSkip) ?: 0
+    val audioSkip = if (audioPath != null) headers.getOrNull(1)?.let(::detectM4sPrefixSkip) ?: 0 else null
     return videoSkip to audioSkip
 }
 

@@ -66,7 +66,11 @@ private data class PreparedInput(
     val rootProcess: Process? = null,
     val writerThread: Thread? = null
 )
-private data class PreparedConversion(val video: PreparedInput, val audio: PreparedInput, val outputUrl: String)
+private data class PreparedConversion(
+    val video: PreparedInput,
+    val audio: PreparedInput?,
+    val outputUrl: String
+)
 
 private data class MemorySnapshot(
     val processPssBytes: Long,
@@ -296,11 +300,11 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         val sourceVideoPath = sourcePair?.videoPath
         val sourceAudioPath = sourcePair?.audioPath
 
-        if ((sourceVideoPath == null && sourceVideoUri == null) ||
-            (sourceAudioPath == null && sourceAudioUri == null)
-        ) {
+        val hasVideoSource = sourceVideoPath != null || sourceVideoUri != null
+        val hasAudioSource = sourceAudioPath != null || sourceAudioUri != null
+        if (!hasVideoSource || (sourcePair == null && !hasAudioSource)) {
             shareAfterConversion = false
-            status = "請先選擇一組影片與音訊。"
+            status = "請先選擇一部影片。"
             return
         }
 
@@ -334,37 +338,52 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
         scope.launch {
             val prepared = withContext(Dispatchers.IO) {
                 runCatching {
-                    val (videoSkip, audioSkip) = if (sourcePair?.videoSkipBytes != null && sourcePair.audioSkipBytes != null) {
-                        sourcePair.videoSkipBytes to sourcePair.audioSkipBytes
-                    } else if (sourceVideoPath != null && sourceAudioPath != null) {
-                        detectRootM4sPrefixSkips(sourceVideoPath, sourceAudioPath)
+                    val skipPair = if (sourceVideoPath != null) {
+                        val knownVideo = sourcePair?.videoSkipBytes
+                        val knownAudio = sourcePair?.audioSkipBytes
+                        if (knownVideo != null && (!hasAudioSource || knownAudio != null)) {
+                            knownVideo to knownAudio
+                        } else {
+                            detectRootM4sPrefixSkips(sourceVideoPath, sourceAudioPath)
+                        }
                     } else {
                         val vSkip = sourcePair?.videoSkipBytes
                             ?: sourceVideoUri?.let { detectM4sPrefixSkip(context, it) } ?: 0
-                        val aSkip = sourcePair?.audioSkipBytes
-                            ?: sourceAudioUri?.let { detectM4sPrefixSkip(context, it) } ?: 0
+                        val aSkip = if (hasAudioSource) {
+                            sourcePair?.audioSkipBytes
+                                ?: sourceAudioUri?.let { detectM4sPrefixSkip(context, it) } ?: 0
+                        } else null
                         vSkip to aSkip
                     }
                     val preparedVideo = prepareFfmpegInput(
-                        context, sourceVideoPath, sourceVideoUri, videoSkip, "video"
+                        context, sourceVideoPath, sourceVideoUri, skipPair.first, "video"
                     )
                     try {
-                        val preparedAudio = prepareFfmpegInput(
-                            context, sourceAudioPath, sourceAudioUri, audioSkip, "audio"
-                        )
-                        val outputUrl = if (exportUri != null) {
-                            FFmpegKitConfig.getSafParameter(context, exportUri, "rw")
-                        } else {
-                            FFmpegKitConfig.getSafParameter(
-                                context,
-                                RamMediaProvider.contentUri(context, requireNotNull(sessionId)),
-                                "rw"
+                        val preparedAudio = if (hasAudioSource) {
+                            prepareFfmpegInput(
+                                context, sourceAudioPath, sourceAudioUri, skipPair.second ?: 0, "audio"
                             )
+                        } else {
+                            null
                         }
-                        check(outputUrl.isNotBlank()) {
-                            if (isExport) "無法開啟選擇的匯出位置。" else "無法建立 RAM 輸出串流。"
+                        try {
+                            val outputUrl = if (exportUri != null) {
+                                FFmpegKitConfig.getSafParameter(context, exportUri, "rw")
+                            } else {
+                                FFmpegKitConfig.getSafParameter(
+                                    context,
+                                    RamMediaProvider.contentUri(context, requireNotNull(sessionId)),
+                                    "rw"
+                                )
+                            }
+                            check(outputUrl.isNotBlank()) {
+                                if (isExport) "無法開啟選擇的匯出位置。" else "無法建立 RAM 輸出串流。"
+                            }
+                            PreparedConversion(preparedVideo, preparedAudio, outputUrl)
+                        } catch (error: Throwable) {
+                            preparedAudio?.let(::cleanupPreparedInput)
+                            throw error
                         }
-                        PreparedConversion(preparedVideo, preparedAudio, outputUrl)
                     } catch (error: Throwable) {
                         cleanupPreparedInput(preparedVideo)
                         throw error
@@ -391,8 +410,14 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
             val command = buildString {
                 append("-y ")
                 append("-i ${shellQuote(streams.video.url)} ")
-                append("-i ${shellQuote(streams.audio.url)} ")
-                append("-map 0:v:0 -map 1:a:0 -c copy -movflags +faststart ")
+                if (streams.audio != null) {
+                    append("-i ${shellQuote(streams.audio.url)} ")
+                }
+                append("-map 0:v:0 ")
+                if (streams.audio != null) {
+                    append("-map 1:a:0 ")
+                }
+                append("-c copy -movflags +faststart ")
                 append(shellQuote(streams.outputUrl))
             }
 
@@ -404,7 +429,7 @@ private fun MediaConverterScreen(initialIntent: Intent?) {
             FFmpegKit.executeAsync(command) { session ->
                 val success = ReturnCode.isSuccess(session.returnCode)
                 cleanupPreparedInput(streams.video)
-                cleanupPreparedInput(streams.audio)
+                streams.audio?.let(::cleanupPreparedInput)
                 scope.launch {
                     converting = false
                     val resultSize = if (sessionId != null) {

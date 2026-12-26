@@ -42,7 +42,7 @@ Expected layout:
         <quality_id>/
             index.json
             video.m4s
-            audio.m4s
+            audio.m4s        (omitted when the source has no audio track)
 ```
 
 The feed parses `entry.json` and `index.json` in memory. Thumbnails are decoded into an 8 MiB in-memory bitmap cache; local covers are read into memory and remote covers are fetched directly into memory. No thumbnail image is written to a cache file.
@@ -50,7 +50,7 @@ The feed parses `entry.json` and `index.json` in memory. Thumbnails are decoded 
 ## Import and output
 
 - Android Storage Access Framework folder picker.
-- Video and audio are always taken together from each parsed PiliPlus quality folder; there are no separate video/audio file pickers. The app can still accept an externally shared matched pair.
+- Video and audio are taken from each parsed PiliPlus quality folder. When a download has no `audio.m4s` (the source video has no audio track), the video is still listed and merged as a silent MP4. There are no separate video/audio file pickers. The app can still accept an externally shared matched pair.
 - Source `.m4s` files are streamed to FFmpeg; the app does not stage duplicate input files.
 - **Share** creates a seekable RAM-backed output session with a unique `content://` URI, then opens Android's share sheet. A later share conversion gets a separate session so it cannot overwrite a result another app may still be reading.
 - **Export** opens Android's Create Document picker first, then FFmpeg writes the MP4 directly to the selected SAF document URI. It does not create a full RAM output session or copy a completed RAM file afterward.
